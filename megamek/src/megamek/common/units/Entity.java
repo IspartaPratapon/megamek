@@ -703,27 +703,25 @@ public abstract class Entity extends TurnOrdered
     private int swarmAttackerId = Entity.NONE;
 
     /**
-     * The id of the target entity this infantry unit is engaged in boarding combat with.
-     * NONE (-1) indicates not in infantry vs. infantry combat.
-     * Target can be AbstractBuildingEntity or Large Naval Vessel.
+     * The id of the target entity this infantry unit is engaged in boarding combat with. NONE (-1) indicates not in
+     * infantry vs. infantry combat. Target can be AbstractBuildingEntity or Large Naval Vessel.
      */
     private int infantryCombatTargetId = Entity.NONE;
 
     /**
-     * True if this entity is the attacker in an infantry vs. infantry combat.
-     * False if defender. Only meaningful if infantryCombatTargetId != NONE.
+     * True if this entity is the attacker in an infantry vs. infantry combat. False if defender. Only meaningful if
+     * infantryCombatTargetId != NONE.
      */
     private boolean infantryCombatIsAttacker = false;
 
     /**
-     * Number of turns this entity has been engaged in infantry vs. infantry combat.
-     * Used for tracking combat duration.
+     * Number of turns this entity has been engaged in infantry vs. infantry combat. Used for tracking combat duration.
      */
     private int infantryCombatTurnCount = 0;
 
     /**
-     * True if this entity (as attacker) wants to withdraw from infantry combat.
-     * Processed during End Phase before combat resolution.
+     * True if this entity (as attacker) wants to withdraw from infantry combat. Processed during End Phase before
+     * combat resolution.
      */
     private boolean infantryCombatWantsWithdrawal = false;
 
@@ -872,10 +870,16 @@ public abstract class Entity extends TurnOrdered
     // roll for sensor check
     private int sensorCheck;
 
-    // the roll for ghost targets
+    // the roll for ghost targets (Legacy mode)
     private Roll ghostTargetRoll;
-    // the roll to override ghost targets
+    // the roll to override ghost targets (Legacy mode)
     private int ghostTargetOverride;
+
+    // Standard mode ghost target bonuses (per TO:AR rules)
+    // Accumulated +N to-hit for attacks AGAINST this unit (from friendly ghost targets)
+    private int ghostTargetDefensiveBonus;
+    // Accumulated +N to-hit for attacks BY this unit (from enemy ghost targets)
+    private int ghostTargetOffensiveBonus;
 
     // Tac Ops HeatSink Coolant Failure number
     protected int heatSinkCoolantFailureFactor;
@@ -1483,6 +1487,16 @@ public abstract class Entity extends TurnOrdered
     public void recalculateTechAdvancement() {
         initTechAdvancement();
         for (Mounted<?> m : getEquipment()) {
+            // ProtoMek EI is built-in per IO:AE p.69 -- only count toward tech level
+            // when tracking neural interface hardware
+            if (isProtoMek()
+                  && (m.getType() instanceof MiscType)
+                  && m.getType().hasFlag(MiscType.F_EI_INTERFACE)
+                  && ((game == null) || !gameOptions().booleanOption(
+                  OptionsConstants.ADVANCED_TRACK_NEURAL_INTERFACE_HARDWARE))) {
+                continue;
+            }
+
             compositeTechLevel.addComponent(m.getType());
             if (m.isArmored()) {
                 compositeTechLevel.addComponent(TA_ARMORED_COMPONENT);
@@ -4439,6 +4453,35 @@ public abstract class Entity extends TurnOrdered
         addEquipment(mounted, loc, rearMounted);
     }
 
+    /**
+     * Adds the given mounted equipment to the unit in the given location (front-facing). This method adds the mounted
+     * to the right equipment lists, updates the unit's tech level and adds one-shot ammo where necessary. Overriding
+     * methods may perform more tasks. This method, by default, does *NOT* create crit slots, update or add linkages nor
+     * handle secondary locations.
+     *
+     * @param mounted The new equipment
+     * @param loc     The location; may be Entity.LOC_NONE
+     *
+     * @throws LocationFullException When the location is full
+     * @see #addEquipment(Mounted, int, boolean)
+     */
+    public final void addEquipment(Mounted<?> mounted, int loc) throws LocationFullException {
+        addEquipment(mounted, loc, false);
+    }
+
+    /**
+     * Adds the given mounted equipment to the unit in the given location, possibly rear-facing depending on the given
+     * parameter. This method adds the mounted to the right equipment lists, updates the unit's tech level and adds
+     * one-shot ammo where necessary. Overriding methods may perform more tasks. This method, by default, does *NOT*
+     * create crit slots, update or add linkages nor handle secondary locations. Overrides for unit types may however
+     * do that.
+     *
+     * @param mounted     The new equipment
+     * @param loc         The location; may be Entity.LOC_NONE
+     * @param rearMounted True to make the equipment rear-facing
+     *
+     * @throws LocationFullException When the location is full
+     */
     public void addEquipment(Mounted<?> mounted, int loc, boolean rearMounted) throws LocationFullException {
         mounted.setLocation(loc, rearMounted);
         equipmentList.add(mounted);
@@ -5428,7 +5471,8 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Adds a critical to the first available slot in the location.
+     * Adds a critical to the first available slot in the location. If the location is invalid or Entity.LOC_NONE,
+     * this method does nothing.
      *
      * @return true if there was room for the critical
      */
@@ -5668,14 +5712,14 @@ public abstract class Entity extends TurnOrdered
     protected abstract int[] getNoOfSlots();
 
     /**
-     * Returns the number of total critical slots in a location
+     * @return The number of total critical slots in the given location.
      */
-    public int getNumberOfCriticalSlots(int loc) {
+    public int getNumberOfCriticalSlots(int location) {
         int[] noOfSlots = getNoOfSlots();
-        if ((null == noOfSlots) || (loc >= noOfSlots.length) || (loc == LOC_NONE)) {
+        if ((null == noOfSlots) || (location >= noOfSlots.length) || (location == LOC_NONE)) {
             return 0;
         }
-        return noOfSlots[loc];
+        return noOfSlots[location];
     }
 
     /**
@@ -5954,26 +5998,59 @@ public abstract class Entity extends TurnOrdered
         if ((ghostTargetRoll == null) || (active && (getGhostTargetRollMoS() < 0)) || isShutDown()) {
             return false;
         }
-        boolean hasGhost = false;
         for (MiscMounted m : getMisc()) {
-            MiscType type = m.getType();
-            // TacOps p. 100 Angle ECM can have ECM/ECCM and Ghost Targets at
-            // the same time
-            if (type.hasFlag(MiscType.F_ECM) &&
-                  (m.curMode().equals("Ghost Targets") ||
-                        m.curMode().equals("ECM & Ghost Targets") ||
-                        m.curMode().equals("ECCM & Ghost Targets")) &&
-                  !(m.isInoperable() || getCrew().isUnconscious())) {
-                hasGhost = true;
-            }
-            if (type.hasFlag(MiscType.F_COMMUNICATIONS) &&
-                  m.curMode().equals("Ghost Targets") &&
-                  (getTotalCommGearTons() >= 7) &&
-                  !(m.isInoperable() || getCrew().isUnconscious())) {
-                hasGhost = true;
+            if (isGhostTargetCapable(m)) {
+                return true;
             }
         }
-        return hasGhost;
+        return false;
+    }
+
+    /**
+     * Checks if this entity has any equipment set to a Ghost Targets mode, without checking PSR success, spaceborne
+     * status, or shutdown state. Used for determining turn eligibility in the PRE_FIRING phase (Standard ghost target
+     * mode).
+     *
+     * @return true if the entity has qualifying equipment in a Ghost Targets mode
+     */
+    public boolean hasGhostTargetEquipment() {
+        for (MiscMounted m : getMisc()) {
+            if (isGhostTargetCapable(m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true if the given equipment is currently set to a Ghost Targets mode and is operational. Used by both
+     * turn eligibility checks and equipment selection in the PRE_FIRING phase.
+     *
+     * @param equipment the misc equipment to check
+     *
+     * @return true if this equipment is generating ghost targets
+     */
+    public boolean isGhostTargetCapable(MiscMounted equipment) {
+        if (equipment.isInoperable() || getCrew().isUnconscious()) {
+            return false;
+        }
+        MiscType type = equipment.getType();
+        if (type.hasFlag(MiscType.F_ECM)
+              && (equipment.curMode().equals("Ghost Targets")
+              || equipment.curMode().equals("ECM & Ghost Targets")
+              || equipment.curMode().equals("ECCM & Ghost Targets"))) {
+            return true;
+        }
+        if (type.hasFlag(MiscType.F_COMMUNICATIONS)
+              && equipment.curMode().equals("Ghost Targets")
+              && (getTotalCommGearTons() >= 7)) {
+            return true;
+        }
+        if (type.hasFlag(MiscType.F_COMMAND_CONSOLE)
+              && equipment.curMode().equals("Ghost Targets")) {
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -7277,9 +7354,13 @@ public abstract class Entity extends TurnOrdered
             activeSensor = nextSensor;
         }
 
-        // ghost target roll
+        // ghost target roll (Legacy mode)
         ghostTargetRoll = Compute.rollD6(2);
         ghostTargetOverride = Compute.d6(2);
+
+        // clear Standard mode ghost target bonuses
+        ghostTargetDefensiveBonus = 0;
+        ghostTargetOffensiveBonus = 0;
 
         // update fatigue count
         if ((null != crew) && isDeployed()) {
@@ -10699,7 +10780,17 @@ public abstract class Entity extends TurnOrdered
 
         // Hidden units are always eligible for PRE phases
         if (phase.isPremovement() || phase.isPreFiring()) {
-            return isHidden();
+            if (isHidden()) {
+                return true;
+            }
+            // Standard ghost target mode: entities with ghost target equipment
+            // are eligible during PRE_FIRING to assign targets
+            if (phase.isPreFiring() && hasGhostTargetEquipment()
+                  && (game != null)
+                  && game.usesStandardGhostTargetMode()) {
+                return true;
+            }
+            return false;
         }
 
         // Hidden units shouldn't be counted for turn order, unless deploying or firing (spotting)
@@ -11006,8 +11097,8 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Determines if this entity can initiate infantry vs infantry combat.
-     * Default implementation returns false. Infantry units override this.
+     * Determines if this entity can initiate infantry vs infantry combat. Default implementation returns false.
+     * Infantry units override this.
      *
      * @return true if this entity can initiate infantry vs infantry combat
      */
@@ -11016,8 +11107,8 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Determines if this entity can reinforce ongoing infantry vs infantry combat.
-     * Default implementation returns false. Infantry units override this.
+     * Determines if this entity can reinforce ongoing infantry vs infantry combat. Default implementation returns
+     * false. Infantry units override this.
      *
      * @return true if this entity can reinforce infantry vs infantry combat
      */
@@ -11026,16 +11117,15 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Check if the entity can initiate NEW infantry vs. infantry combat.
-     * This is for the PREEND_DECLARATIONS phase.
+     * Check if the entity can initiate NEW infantry vs. infantry combat. This is for the PREEND_DECLARATIONS phase.
      */
     public boolean isEligibleForPreEndDeclarations() {
         return canInitiateInfantryVsInfantryCombat();
     }
 
     /**
-     * Check if the entity can participate in ONGOING infantry vs. infantry combat.
-     * This is for the INFANTRY_VS_INFANTRY_COMBAT phase.
+     * Check if the entity can participate in ONGOING infantry vs. infantry combat. This is for the
+     * INFANTRY_VS_INFANTRY_COMBAT phase.
      */
     public boolean isEligibleForInfantryVsInfantry() {
         return canReinforceInfantryVsInfantry();
@@ -11924,33 +12014,18 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Returns whether this unit has an active Enhanced Imaging (EI) cockpit system. EI cockpit is always required (it's
-     * built into the unit at construction). When the "Track Neural Interface Hardware" option is enabled, the pilot
-     * must also have the EI implant. When tracking is disabled, only the cockpit is required (original behavior).
-     *
-     * <p>Note: EI has inverted requirements compared to DNI:</p>
-     * <ul>
-     *   <li>DNI: Implant always required, hardware conditional on tracking</li>
-     *   <li>EI: Hardware (cockpit) always required, implant conditional on tracking</li>
-     * </ul>
+     * Returns whether this unit has an active Enhanced Imaging (EI) cockpit system. The EI implant is the primary
+     * requirement (same pattern as DNI via {@link #isNeuralInterfaceActive}). When tracking hardware is disabled
+     * (default), the implant alone provides EI benefits. When tracking is enabled, the unit must also have EI cockpit
+     * equipment that is not shut down.
      *
      * @return true if the unit has an active EI cockpit system
      */
     public boolean hasActiveEiCockpit() {
-        // EI cockpit is always required (it's built into the unit)
-        if (!hasEiCockpit()) {
-            return false;
-        }
-
-        // When tracking hardware, also require EI implant on pilot
-        if ((game != null) && gameOptions().booleanOption(OptionsConstants.ADVANCED_TRACK_NEURAL_INTERFACE_HARDWARE)) {
-            if (!hasAbility(OptionsConstants.MD_EI_IMPLANT)) {
-                return false;
-            }
-        }
-
-        // EI-specific: check if interface is in "Off" mode
-        return !isEiShutdown();
+        return isNeuralInterfaceActive(
+              hasAbility(OptionsConstants.MD_EI_IMPLANT),
+              hasEiCockpit() && !isEiShutdown()
+        );
     }
 
     /**
@@ -13129,6 +13204,16 @@ public abstract class Entity extends TurnOrdered
 
                 misc.getType().setModes(modes.toArray(stringArray));
             }
+
+            // Vehicle Cockpit Command Console: add Ghost Targets mode when option is enabled
+            if (misc.getType().hasFlag(MiscType.F_COMMAND_CONSOLE)
+                  && gameOpts.booleanOption(OptionsConstants.ADVANCED_TAC_OPS_GHOST_TARGET)) {
+                ArrayList<String> modes = new ArrayList<>();
+                modes.add("Default");
+                modes.add("Ghost Targets");
+                misc.getType().setModes(modes.toArray(new String[0]));
+                misc.getType().setInstantModeSwitch(false);
+            }
         }
     }
 
@@ -13332,6 +13417,40 @@ public abstract class Entity extends TurnOrdered
 
     public int getGhostTargetOverride() {
         return ghostTargetOverride;
+    }
+
+    /**
+     * @return the accumulated to-hit bonus for attacks AGAINST this unit from friendly ghost targets (Standard mode
+     *       only, per TO:AR)
+     */
+    public int getGhostTargetDefensiveBonus() {
+        return ghostTargetDefensiveBonus;
+    }
+
+    /**
+     * @return the accumulated to-hit bonus for attacks BY this unit from enemy ghost targets (Standard mode only, per
+     *       TO:AR)
+     */
+    public int getGhostTargetOffensiveBonus() {
+        return ghostTargetOffensiveBonus;
+    }
+
+    /**
+     * Increment the defensive ghost target bonus (attacks against this unit are harder). Capped at +3 per TO:AR rules.
+     *
+     * @param amount the amount to add (typically +1 per successful ghost target roll)
+     */
+    public void addGhostTargetDefensiveBonus(int amount) {
+        ghostTargetDefensiveBonus = Math.min(3, ghostTargetDefensiveBonus + amount);
+    }
+
+    /**
+     * Increment the offensive ghost target bonus (attacks by this unit are harder). Capped at +3 per TO:AR rules.
+     *
+     * @param amount the amount to add (typically +1 per successful ghost target roll)
+     */
+    public void addGhostTargetOffensiveBonus(int amount) {
+        ghostTargetOffensiveBonus = Math.min(3, ghostTargetOffensiveBonus + amount);
     }
 
     public int getCoolantFailureAmount() {
@@ -16024,7 +16143,13 @@ public abstract class Entity extends TurnOrdered
     }
 
     public void setStructuralTechRating(int structuralTechRating) {
-        this.structuralTechRating = TechRating.fromIndex(structuralTechRating);
+        if (TechRating.isValidIndex(structuralTechRating)) {
+            this.structuralTechRating = TechRating.fromIndex(structuralTechRating);
+        } else {
+            LOGGER.warn("Invalid structural TechRating index {} for {} {}, defaulting to C",
+                  structuralTechRating, getChassis(), getModel());
+            this.structuralTechRating = TechRating.C;
+        }
     }
 
     /**
@@ -16053,7 +16178,13 @@ public abstract class Entity extends TurnOrdered
     }
 
     public void setArmorTechRating(int armorTechRating) {
-        this.armorTechRating = TechRating.fromIndex(armorTechRating);
+        if (TechRating.isValidIndex(armorTechRating)) {
+            this.armorTechRating = TechRating.fromIndex(armorTechRating);
+        } else {
+            LOGGER.warn("Invalid armor TechRating index {} for {} {}, defaulting to C",
+                  armorTechRating, getChassis(), getModel());
+            this.armorTechRating = TechRating.C;
+        }
     }
 
     public TechRating getEngineTechRating() {
@@ -16068,7 +16199,13 @@ public abstract class Entity extends TurnOrdered
     }
 
     public void setEngineTechRating(int engineTechRating) {
-        this.engineTechRating = TechRating.fromIndex(engineTechRating);
+        if (TechRating.isValidIndex(engineTechRating)) {
+            this.engineTechRating = TechRating.fromIndex(engineTechRating);
+        } else {
+            LOGGER.warn("Invalid engine TechRating index {} for {} {}, defaulting to C",
+                  engineTechRating, getChassis(), getModel());
+            this.engineTechRating = TechRating.C;
+        }
     }
 
     /**
