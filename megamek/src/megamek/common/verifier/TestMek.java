@@ -113,6 +113,29 @@ public class TestMek extends TestEntity {
         return new Structure(type, mek.isSuperHeavy(), mek.getMovementMode());
     }
 
+    @Override
+    public double getWeightStructure() {
+        if (!mek.isFrankenMek()) {
+            return super.getWeightStructure();
+        }
+        double structureWeight = 0;
+        for (int loc = 0; loc < mek.locations(); loc++) {
+            double fraction = mek.getFrankenMekStructureWeightFraction(loc);
+            if (fraction <= 0) {
+                continue;
+            }
+            int donorTonnage = mek.getFrankenMekStructureTonnage(loc);
+            double fullMekStructureWeight = Structure.getWeightStructure(
+                  mek.getFrankenMekStructureType(loc),
+                  donorTonnage,
+                  Ceil.HALF_TON,
+                  donorTonnage > 100,
+                  mek.getMovementMode());
+            structureWeight += fullMekStructureWeight * fraction;
+        }
+        return TestEntity.ceil(structureWeight, Ceil.HALF_TON);
+    }
+
     public static Integer maxJumpMP(Mek mek) {
         if (mek.isSuperHeavy()) {
             return 0;
@@ -546,6 +569,74 @@ public class TestMek extends TestEntity {
         return correct;
     }
 
+    private int countInternalStructureCriticalSlots(Mek mek, int location) {
+        int count = 0;
+        for (int slot = 0; slot < mek.getNumberOfCriticalSlots(location); slot++) {
+            CriticalSlot criticalSlot = mek.getCritical(location, slot);
+            if (criticalSlot == null) {
+                continue;
+            }
+            EquipmentType equipmentType = mek.getEquipmentType(criticalSlot);
+            if ((equipmentType != null) && EquipmentType.isStructureType(equipmentType)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean correctFrankenMekInternalStructureCrits(StringBuffer buff) {
+        boolean illegal = false;
+        for (int location = 0; location < mek.locations(); location++) {
+            EquipmentType structure = mek.getFrankenMekStructureEquipment(location);
+            // does this structure type even take up slots in the first place
+            boolean structureUsesSlots = structure != null && structure.getNumCriticalSlots(mek) > 0;
+
+            int actualStructureCrits = countInternalStructureCriticalSlots(mek, location);
+            int actualMatchingStructureCrits = structure == null ? 0 : mek.getNumberOfCriticalSlots(structure, location);
+            boolean hasOnlyMatchingStructureCrits = actualStructureCrits == actualMatchingStructureCrits;
+
+            boolean validStructureCrits = structureUsesSlots
+                  ? hasOnlyMatchingStructureCrits
+                  : actualStructureCrits == 0;
+            if (!validStructureCrits) {
+                buff.append("The FrankenMek internal structure of ")
+                      .append(mek.getLocationName(location))
+                      .append(" has crit slots that do not match the configured structure type\n");
+                illegal = true;
+            }
+        }
+        return illegal;
+    }
+
+    private boolean correctFrankenMekConfiguration(StringBuffer buff) {
+        boolean illegal = false;
+        if (mek.isOmni()) {
+            buff.append("FrankenMeks cannot be OmniMeks\n");
+            illegal = true;
+        }
+        int centerTorsoTonnage = mek.getFrankenMekStructureTonnage(Mek.LOC_CENTER_TORSO);
+        for (int location = 0; location < mek.locations(); location++) {
+            if (location == Mek.LOC_CENTER_TORSO) {
+                continue;
+            }
+            int locationTonnage = mek.getFrankenMekStructureTonnage(location);
+            if ((centerTorsoTonnage <= 100) && (locationTonnage > 100)) {
+                buff.append("The FrankenMek structure tonnage of ")
+                      .append(mek.getLocationName(location))
+                      .append(" exceeds 100 while the center torso is 100 tons or less\n");
+                illegal = true;
+            }
+            if (mek.locationIsLeg(location)
+                  && (locationTonnage < centerTorsoTonnage)) {
+                buff.append("The FrankenMek structure tonnage of ")
+                      .append(mek.getLocationName(location))
+                      .append(" is lower than the center torso\n");
+                illegal = true;
+            }
+        }
+        return illegal;
+    }
+
     private boolean checkSystemCriticalSlots(StringBuffer buff) {
         // Engine criticalSlots
         boolean engineCorrect = true;
@@ -750,8 +841,8 @@ public class TestMek extends TestEntity {
 
         boolean hasStealth = mek.hasStealth();
         boolean hasC3 = mek.hasAnyC3System();
-        boolean hasHarjelII = false;
-        boolean hasHarjelIII = false;
+        boolean hasHarJelII = false;
+        boolean hasHarJelIII = false;
         boolean hasNullSig = false;
         boolean hasVoidSig = false;
         boolean hasTC = false;
@@ -767,8 +858,8 @@ public class TestMek extends TestEntity {
         // so we don't have to execute another loop each time one of those situations
         // comes up.
         for (MiscMounted m : mek.getMisc()) {
-            hasHarjelII |= m.getType().hasFlag(MiscType.F_HARJEL_II);
-            hasHarjelIII |= m.getType().hasFlag(MiscType.F_HARJEL_III);
+            hasHarJelII |= m.getType().hasFlag(MiscType.F_HARJEL_II);
+            hasHarJelIII |= m.getType().hasFlag(MiscType.F_HARJEL_III);
             hasNullSig |= m.getType().hasFlag(MiscType.F_NULL_SIG);
             hasVoidSig |= m.getType().hasFlag(MiscType.F_VOID_SIG);
             hasTC |= m.getType().hasFlag(MiscType.F_TARGETING_COMPUTER);
@@ -890,24 +981,23 @@ public class TestMek extends TestEntity {
                     }
                 }
             }
-            if (misc.hasFlag(MiscType.F_HEAD_TURRET) && isCockpitLocation(Mek.LOC_HEAD)) {
-                illegal = true;
-                buff.append("head turret requires torso mounted cockpit\n");
-            }
 
+            // Tactical Operations: Advanced Rules & Equipment, p. 158
             if (misc.hasFlag(MiscType.F_SHOULDER_TURRET) && mek instanceof QuadMek) {
                 illegal = true;
-                buff.append("quad meks can't mount shoulder turrets\n");
+                buff.append("Quad meks can't mount shoulder turrets\n");
             }
 
-            if (misc.hasFlag(MiscType.F_SHOULDER_TURRET)) {
-                if (m.getLocation() != Mek.LOC_RIGHT_TORSO
-                      && m.getLocation() != Mek.LOC_LEFT_TORSO) {
-                    if (mek.countWorkingMisc(MiscType.F_SHOULDER_TURRET, m.getLocation()) > 1) {
-                        illegal = true;
-                        buff.append("max of 1 shoulder turret per side torso\n");
-                    }
-                }
+            // Tactical Operations: Advanced Rules & Equipment, p. 158
+            if (misc.hasFlag(MiscType.F_HEAD_TURRET) && isCockpitLocation(Mek.LOC_HEAD)) {
+                illegal = true;
+                buff.append("Head turret requires torso mounted cockpit\n");
+            }
+
+            // Tactical Operations: Advanced Rules & Equipment, p. 158
+            if (misc.hasFlag(MiscType.F_QUAD_TURRET) && !(mek instanceof QuadMek)) {
+                illegal = true;
+                buff.append("Only quad meks can mount quad turrets\n");
             }
 
             if (misc.hasFlag(MiscType.F_TRACKS)) {
@@ -947,13 +1037,14 @@ public class TestMek extends TestEntity {
                     buff.append(misc.getName()).append(" can only be mounted on a quad mek.\n");
                     illegal = true;
                 }
-                if (!mek.hasReinforcedStructure()) {
-                    buff.append(misc.getName()).append(" requires reinforced structure.\n");
-                    illegal = true;
-                }
                 for (int loc = 0; loc < mek.locations(); loc++) {
-                    if (mek.locationIsTorso(loc)
-                          && countCriticalSlotsFromEquipInLocation(mek, m, loc) != 1) {
+                    if (!mek.locationIsTorso(loc)) continue;
+                    if (!mek.hasReinforcedStructure(loc)) {
+                        illegal = true;
+                        buff.append(misc.getName()).append(" requires reinforced structure in each torso location.\n");
+                        break;
+                    }
+                    if (countCriticalSlotsFromEquipInLocation(mek, m, loc) != 1) {
                         illegal = true;
                         buff.append(misc.getName()).append(" requires one critical slot in each torso location.\n");
                         break;
@@ -1025,12 +1116,40 @@ public class TestMek extends TestEntity {
                 illegal = true;
             }
 
+            // TM p.242 / TW: only quad BattleMeks and quad IndustrialMeks may mount a bridgelayer.
+            if ((misc.hasFlag(MiscType.F_LIGHT_BRIDGE_LAYER)
+                  || misc.hasFlag(MiscType.F_MEDIUM_BRIDGE_LAYER)
+                  || misc.hasFlag(MiscType.F_HEAVY_BRIDGE_LAYER))
+                  && !mek.isQuadMek()) {
+                buff.append("Only quad meks may mount ").append(misc.getName()).append("\n");
+                illegal = true;
+            }
+
             if ((misc.hasFlag(MiscType.F_CHAIN_DRAPE_APRON) || misc.hasFlag(MiscType.F_CHAIN_DRAPE_PONCHO))
                   && (mek.isQuadMek() || mek.getCockpitType() == Mek.COCKPIT_TORSO_MOUNTED)
             ) {
                 buff.append("Quad meks and meks with torso cockpits may only mount a chain drape as a Cape");
                 illegal = true;
             }
+        }
+
+        // Tactical Operations: Advanced Rules & Equipment, p. 158
+        if (mek.countWorkingMisc(MiscType.F_SHOULDER_TURRET, Mek.LOC_LEFT_TORSO) > 1
+              || mek.countWorkingMisc(MiscType.F_SHOULDER_TURRET, Mek.LOC_RIGHT_TORSO) > 1) {
+            illegal = true;
+            buff.append("Max of 1 shoulder turret per side torso\n");
+        }
+
+        // Tactical Operations: Advanced Rules & Equipment, p. 158
+        if (mek.countWorkingMisc(MiscType.F_HEAD_TURRET) > 1) {
+            illegal = true;
+            buff.append("Max of 1 head turret\n");
+        }
+
+        // Tactical Operations: Advanced Rules & Equipment, p. 158
+        if (mek.countWorkingMisc(MiscType.F_QUAD_TURRET) > 1) {
+            illegal = true;
+            buff.append("Max of 1 quad turret\n");
         }
 
         if (mek.isSuperHeavy()) {
@@ -1357,12 +1476,12 @@ public class TestMek extends TestEntity {
             }
         }
 
-        if (hasHarjelII && hasHarjelIII) {
+        if (hasHarJelII && hasHarJelIII) {
             illegal = true;
             buff.append("Can't mix HarJel II and HarJel III\n");
         }
 
-        if (hasHarjelII || hasHarjelIII) {
+        if (hasHarJelII || hasHarJelIII) {
             if (mek.isIndustrial()) {
                 buff.append("Cannot mount HarJel repair system on IndustrialMek\n");
                 illegal = true;
@@ -1436,13 +1555,18 @@ public class TestMek extends TestEntity {
         // fully loaded unit in MML and
         // will make units appear invalid during loading (MML calls
         // UnitUtil.expandUnitMounts() after loading)
-        String structureName = EquipmentType.getStructureTypeName(mek.getStructureType(),
-              TechConstants.isClan(mek.getStructureTechLevel()));
-        EquipmentType structure = EquipmentType.get(structureName);
-        int requiredStructureCrits = structure.getNumCriticalSlots(mek);
-        if (mek.getNumberOfCriticalSlots(structure) != requiredStructureCrits) {
-            buff.append("The internal structure of this mek is not using the correct number of crit slots\n");
-            illegal = true;
+        if (mek.isFrankenMek()) {
+            illegal |= correctFrankenMekConfiguration(buff);
+            illegal |= correctFrankenMekInternalStructureCrits(buff);
+        } else {
+            String structureName = EquipmentType.getStructureTypeName(mek.getStructureType(),
+                  TechConstants.isClan(mek.getStructureTechLevel()));
+            EquipmentType structure = EquipmentType.get(structureName);
+            int requiredStructureCrits = structure.getNumCriticalSlots(mek);
+            if (mek.getNumberOfCriticalSlots(structure) != requiredStructureCrits) {
+                buff.append("The internal structure of this mek is not using the correct number of crit slots\n");
+                illegal = true;
+            }
         }
 
         if (hasPartialWing && hasMekJumpBooster) {
@@ -1597,6 +1721,17 @@ public class TestMek extends TestEntity {
                   && !mek.hasSystem(Mek.SYSTEM_ENGINE, location)) {
                 if (buffer != null) {
                     buffer.append(eq.getName()).append(" must be placed in the a location with an engine critical.\n");
+                }
+                return false;
+            }
+            // TM p.242 / TW: only quad BattleMeks/IndustrialMeks may mount a bridgelayer, so it has no valid location
+            // on any other mek (this blocks placement in MML/construction, not just flags the finished unit invalid).
+            if ((eq.hasFlag(MiscType.F_LIGHT_BRIDGE_LAYER)
+                  || eq.hasFlag(MiscType.F_MEDIUM_BRIDGE_LAYER)
+                  || eq.hasFlag(MiscType.F_HEAVY_BRIDGE_LAYER))
+                  && !mek.isQuadMek()) {
+                if (buffer != null) {
+                    buffer.append(eq.getName()).append(" may only be mounted on a quad mek.\n");
                 }
                 return false;
             }

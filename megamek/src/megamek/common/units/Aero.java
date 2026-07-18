@@ -1,6 +1,6 @@
 /*
   Copyright (C) 2000-2003 Ben Mazur (bmazur@sev.org)
- * Copyright (C) 2008-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2008-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -75,6 +75,12 @@ public abstract class Aero extends Entity implements IAero, IBomber {
 
     @Serial
     private static final long serialVersionUID = 7196307097459255187L;
+
+    /** An aerospace crew can only abandon on the ground; the server's abandonEntity has no airborne path. */
+    @Override
+    public boolean canEjectCrew() {
+        return crewCanLeave() && !isAirborne();
+    }
 
     // locations
     public static final int LOC_NOSE = 0;
@@ -411,10 +417,10 @@ public abstract class Aero extends Entity implements IAero, IBomber {
     }
 
     @Override
-    protected void addSystemTechAdvancement(CompositeTechLevel ctl) {
-        super.addSystemTechAdvancement(ctl);
+    protected void addSystemTechAdvancement(CompositeTechLevel techLevel) {
+        super.addSystemTechAdvancement(techLevel);
         if (isFighter() && (getCockpitTechAdvancement() != null)) {
-            ctl.addComponent(getCockpitTechAdvancement());
+            techLevel.addComponent(getCockpitTechAdvancement(), getCockpitTypeString());
         }
     }
 
@@ -493,6 +499,10 @@ public abstract class Aero extends Entity implements IAero, IBomber {
         if (getPartialRepairs().booleanOption("aero_engine_crit")) {
             mp--;
         }
+
+        // Improved Magnetic Pulse (iATM IMP) missile Safe Thrust reduction (IO IMP rules). Zero for
+        // large craft, which never accumulate IMP hits, so they are unaffected as the rules require.
+        mp = Math.max(0, mp - getImpMpReduction());
 
         if (!mpCalculationSetting.ignoreGrounded() && !isAirborne()) {
             mp = isSpheroid() ? 0 : mp / 2;
@@ -1635,7 +1645,10 @@ public abstract class Aero extends Entity implements IAero, IBomber {
         if (isAirborne()) {
             return super.getRunMP(mpCalculationSetting);
         } else {
-            return super.getWalkMP(mpCalculationSetting);
+            // Grounded aero: no run multiplier; cap at the grounded walk MP. Use Aero.getWalkMP (not Entity's)
+            // so the spheroid-grounded -> 0 and aerodyne-grounded -> thrust/2 rule at line 497 is honored.
+            // See issue #8187: bypassing this gave grounded spheroid Dropships non-zero run MP.
+            return getWalkMP(mpCalculationSetting);
         }
     }
 
@@ -1830,11 +1843,6 @@ public abstract class Aero extends Entity implements IAero, IBomber {
             return (int) (rating / (int) weight) + 2;
         }
         return (getEngine().getRating() / (int) weight) + 2;
-    }
-
-    @Override
-    public boolean isNuclearHardened() {
-        return true;
     }
 
     @Override
@@ -2476,11 +2484,6 @@ public abstract class Aero extends Entity implements IAero, IBomber {
     @Override
     public boolean isPrimitive() {
         return (getCockpitType() == Aero.COCKPIT_PRIMITIVE);
-    }
-
-    @Override
-    public String getLocationDamage(int loc) {
-        return "";
     }
 
     public String getCritDamageString() {

@@ -786,19 +786,11 @@ public abstract class AbstractBuildingEntity extends Entity implements IBuilding
         return 0;
     }
 
-    /**
-     * Checks if the unit is hardened against nuclear strikes.
-     *
-     * @return true if this is a hardened unit.
-     */
     @Override
     public boolean isNuclearHardened() {
         return false;
     }
 
-    /**
-     * @return the total tonnage of communications gear in this entity
-     */
     @Override
     public int getTotalCommGearTons() {
         return getExtraCommGearTons();
@@ -808,12 +800,6 @@ public abstract class AbstractBuildingEntity extends Entity implements IBuilding
     public int getEngineHits() {
         return 0;
     }
-
-    @Override
-    public String getLocationDamage(int loc) {
-        return "";
-    }
-
 
     /**
      * Buildings are salvageable unless they have completely collapsed. A building has completely collapsed when all
@@ -1141,9 +1127,18 @@ public abstract class AbstractBuildingEntity extends Entity implements IBuilding
         building.setBurning(onFire, boardToRelative(coords));
     }
 
+    /**
+     * Demolition charges anchor to an absolute board hex, which only works for structures that cannot move.
+     * {@link BuildingEntity} overrides this with a real implementation; {@link MobileStructure} must provide its own
+     * (or remain unsupported) if mobile structures are ever ruled to be valid demolition targets.
+     *
+     * @throws UnsupportedOperationException always; subclasses that support demolition charges must override
+     */
     @Override
     public void addDemolitionCharge(int playerId, int damage, Coords pos) {
-        building.addDemolitionCharge(playerId, damage, boardToRelative(pos));
+        throw new UnsupportedOperationException(
+              "Demolition charges are not supported on " + getClass().getSimpleName()
+                    + "; only immobile structures can have charges placed on them");
     }
 
     @Override

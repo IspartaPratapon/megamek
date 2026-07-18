@@ -1,7 +1,7 @@
 /*
   Copyright (C) 2000-2004 Ben Mazur (bmazur@sev.org)
  * Copyright (C) 2013 Edward Cullen (eddy@obsessedcomputers.co.uk)
- * Copyright (C) 2002-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2002-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -56,10 +56,10 @@ import megamek.common.equipment.EquipmentType;
 import megamek.common.equipment.Transporter;
 import megamek.common.preference.PreferenceManager;
 import megamek.common.units.Aero;
+import megamek.common.units.ConvInfantry;
 import megamek.common.units.DropShuttleBay;
 import megamek.common.units.Entity;
 import megamek.common.units.EntityWeightClass;
-import megamek.common.units.Infantry;
 import megamek.common.units.Mek;
 import megamek.common.units.NavalRepairFacility;
 import megamek.common.units.Tank;
@@ -637,7 +637,26 @@ public class MekSummaryCache {
         done();
     }
 
-    private MekSummary getSummary(Entity e, File f, String entry) {
+    /**
+     * Builds a fully populated {@link MekSummary} from a standalone unit file, without requiring the entire unit
+     * cache to be loaded. The unit does not need to be part of the official cache.
+     *
+     * <p>This is intended for tooling (such as the SVG mass printer) that needs to process arbitrary or custom
+     * {@code .blk}/{@code .mtf} files.</p>
+     *
+     * @param unitFile the unit file to parse
+     *
+     * @return a populated {@link MekSummary}, or {@code null} if the file could not be loaded
+     */
+    public static @Nullable MekSummary getSummaryFromFile(File unitFile) {
+        Entity entity = MekSummary.loadEntity(unitFile);
+        if (entity == null) {
+            return null;
+        }
+        return getSummary(entity, unitFile, null);
+    }
+
+    private static MekSummary getSummary(Entity e, File f, String entry) {
         MekSummary ms = new MekSummary();
         ms.setName(e.getShortNameRaw());
         ms.setChassis(e.getChassis());
@@ -652,7 +671,7 @@ public class MekSummaryCache {
             ms.setFluffImage(e.getFluff().getBase64FluffImage().getBase64String());
         }
         ms.setMilitary(e.isMilitary());
-        ms.setMountedInfantry((e instanceof Infantry) && ((Infantry) e).getMount() != null);
+        ms.setMountedInfantry((e instanceof ConvInfantry infantry) && infantry.isMounted());
 
         int tankTurrets = 0;
         if (e instanceof Tank) {
@@ -661,6 +680,8 @@ public class MekSummaryCache {
         ms.setTankTurrets(tankTurrets);
         ms.setSourceFile(f);
         ms.setSource(e.getSource());
+        ms.setPublished(e.getPublished());
+        ms.setNonCanonBySource(e.isNonCanonBySource());
         ms.setEntryName(entry);
         ms.setYear(e.getYear());
         ms.setType(e.getTechLevel());
@@ -686,10 +707,13 @@ public class MekSummaryCache {
         }
 
         ms.setBV(e.calculateBattleValue(true, true));
+        ms.setGenericBattleValue(e.getGenericBattleValue());
         ms.setLevel(TechConstants.T_SIMPLE_LEVEL[e.getTechLevel()]);
         ms.setAdvancedYear(e.getProductionDate(e.isClan()));
         ms.setStandardYear(e.getCommonDate(e.isClan()));
         ms.setExtinctRange(e.getExtinctionRange());
+        ms.setForceGeneratorAvailability(e.getForceGeneratorAvailability());
+        ms.setMissionRoles(e.getMissionRoles());
         ms.setCost((long) e.getCost(false));
         ms.setDryCost((long) e.getCost(true));
         ms.setAlternateCost((int) e.getAlternateCost());
@@ -745,6 +769,7 @@ public class MekSummaryCache {
         // Check to see if this entity has a cockpit, and if so, set its type
         if ((e instanceof Mek)) {
             ms.setCockpitType(((Mek) e).getCockpitType());
+            ms.setFrankenMek(((Mek) e).isFrankenMek());
         } else if ((e instanceof Aero)) {
             ms.setCockpitType(((Aero) e).getCockpitType());
         } else {

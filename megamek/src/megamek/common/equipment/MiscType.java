@@ -277,6 +277,7 @@ public class MiscType extends EquipmentType {
 
     // Flag for Infantry Equipment
     public static final MiscTypeFlag F_INF_EQUIPMENT = MiscTypeFlag.F_INF_EQUIPMENT;
+    public static final MiscTypeFlag F_ANTI_MEK_GEAR = MiscTypeFlag.F_ANTI_MEK_GEAR;
     public static final MiscTypeFlag F_SCM = MiscTypeFlag.F_SCM;
     public static final MiscTypeFlag F_VIRAL_JAMMER_HOMING = MiscTypeFlag.F_VIRAL_JAMMER_HOMING;
     public static final MiscTypeFlag F_VIRAL_JAMMER_DECOY = MiscTypeFlag.F_VIRAL_JAMMER_DECOY;
@@ -482,30 +483,7 @@ public class MiscType extends EquipmentType {
         }
         // check for known formulas
         if (hasFlag(F_JUMP_JET) || hasFlag(F_UMU)) {
-            double multiplier = 1.0;
-            if (hasFlag(MiscTypeFlag.S_IMPROVED)) {
-                multiplier = 2.0;
-            }
-            if (hasFlag(MiscTypeFlag.S_PROTOTYPE) && (hasFlag(MiscTypeFlag.S_IMPROVED))) {
-                multiplier = 1.0;
-            }
-            if (hasFlag(F_PROTOMEK_EQUIPMENT)) {
-                if (entity.getWeight() < 6) {
-                    return 0.05 * multiplier;
-                } else if (entity.getWeight() < 10) {
-                    return 0.1 * multiplier;
-                } else {
-                    return 0.15 * multiplier;
-                }
-            } else {
-                if (entity.getWeight() <= 55.0) {
-                    return 0.5 * multiplier;
-                } else if (entity.getWeight() <= 85.0) {
-                    return multiplier;
-                } else {
-                    return 2.0 * multiplier;
-                }
-            }
+            return getJumpJetTonnage(entity, location);
         } else if (hasFlag(F_PARTIAL_WING) && hasFlag(F_MEK_EQUIPMENT)) {
             if (isClan()) {
                 return defaultRounding.round(entity.getWeight() * 0.05, entity);
@@ -628,24 +606,9 @@ public class MiscType extends EquipmentType {
                 return defaultRounding.round(entity.getWeight() * 0.15, entity);
             }
         } else if (hasFlag(F_TARGETING_COMPUTER)) {
-            // based on tonnage of direct_fire weaponry
-            double fTons = 0.0;
-            for (Mounted<?> m : entity.getWeaponList()) {
-                WeaponType wt = (WeaponType) m.getType();
-                if (wt.hasFlag(WeaponType.F_DIRECT_FIRE)) {
-                    fTons += m.getTonnage();
-                }
-            }
-            for (Mounted<?> m : entity.getMisc()) {
-                MiscType mt = (MiscType) m.getType();
-                if (mt.hasFlag(MiscType.F_RISC_LASER_PULSE_MODULE)) {
-                    fTons += m.getTonnage();
-                }
-            }
-            if (isClan()) {
-                return RoundWeight.nextTon(fTons / 5.0);
-            }
-            return RoundWeight.nextTon(fTons / 4.0);
+            double relevantEquipmentWeight = targetingComputerRelevantEquipmentWeight(entity);
+            return RoundWeight.nextTon(relevantEquipmentWeight / (isClan() ? 5.0 : 4.0));
+
         } else if (hasFlag(MiscType.F_FERRO_FIBROUS) || hasFlag(MiscType.F_FERRO_FIBROUS_PROTO)) {
             double tons = 0.0;
             if (!entity.hasPatchworkArmor()) {
@@ -884,6 +847,43 @@ public class MiscType extends EquipmentType {
         return 1.0f;
     }
 
+    private double getJumpJetTonnage(Entity entity, int location) {
+        double unitTonnage = entity.getWeight();
+        if ((entity instanceof Mek mek) && mek.isFrankenMek() && (location >= 0) && (location < mek.locations())) {
+            // The tonnage of jump jets on a FrankenMek is derived from the tonnage of the structure in the location they are mounted in,
+            // up to the tonnage of the center torso (can't mount JJ with tonnage higher than CT, rule on CO:213)
+            int centerTorsoTonnage = mek.getFrankenMekStructureTonnage(Mek.LOC_CENTER_TORSO);
+            unitTonnage = Math.min(mek.getFrankenMekStructureTonnage(location), centerTorsoTonnage);
+        }
+        return getJumpJetTonnage(unitTonnage);
+    }
+
+    private double getJumpJetTonnage(double unitTonnage) {
+        double multiplier = 1.0;
+        if (hasFlag(MiscTypeFlag.S_IMPROVED)) {
+            multiplier = 2.0;
+        }
+        if (hasFlag(MiscTypeFlag.S_PROTOTYPE) && hasFlag(MiscTypeFlag.S_IMPROVED)) {
+            multiplier = 1.0;
+        }
+        if (hasFlag(F_PROTOMEK_EQUIPMENT)) {
+            if (unitTonnage < 6) {
+                return 0.05 * multiplier;
+            } else if (unitTonnage < 10) {
+                return 0.1 * multiplier;
+            } else {
+                return 0.15 * multiplier;
+            }
+        }
+        if (unitTonnage <= 55.0) {
+            return 0.5 * multiplier;
+        } else if (unitTonnage <= 85.0) {
+            return multiplier;
+        } else {
+            return 2.0 * multiplier;
+        }
+    }
+
     /**
      * Determines whether the cost of this equipment is variable.
      *
@@ -953,26 +953,10 @@ public class MiscType extends EquipmentType {
                     costValue = (entity.hasEngine() ? entity.getEngine().getRating() : 0) * mascTonnage * 1000;
                 }
             } else if (hasFlag(MiscType.F_TARGETING_COMPUTER)) {
-                int tCompTons = 0;
-                double fTons = 0.0f;
-                for (Mounted<?> mo : entity.getWeaponList()) {
-                    WeaponType wt = (WeaponType) mo.getType();
-                    if (wt.hasFlag(WeaponType.F_DIRECT_FIRE)) {
-                        fTons += mo.getTonnage();
-                    }
-                }
-
-                for (MiscMounted mounted : entity.getMisc()) {
-                    if (mounted.getType().hasFlag(MiscType.F_RISC_LASER_PULSE_MODULE)) {
-                        fTons += mounted.getTonnage();
-                    }
-                }
-                if (getInternalName().equals("ISTargeting Computer")) {
-                    tCompTons = (int) Math.ceil(fTons / 4.0f);
-                } else if (getInternalName().equals("CLTargeting Computer")) {
-                    tCompTons = (int) Math.ceil(fTons / 5.0f);
-                }
-                costValue = tCompTons * 10000;
+                double relevantEquipmentWeight = targetingComputerRelevantEquipmentWeight(entity);
+                // FIXME: hooray, there's 3 different versions of determining if the TC is Clan here in MiscType
+                double divider = is("ISTargeting Computer") ? 4 : 5;
+                costValue = 10_000 * (int) Math.ceil(relevantEquipmentWeight / divider);
 
             } else if (hasFlag(MiscType.F_BADC)) {
                 int tDCCost = switch (getInternalName()) {
@@ -1107,23 +1091,11 @@ public class MiscType extends EquipmentType {
             // Aero armor doesn't take up criticalSlots
             return 0;
         } else if (hasFlag(F_TARGETING_COMPUTER)) {
-            // based on tonnage of direct_fire weaponry
-            double fTons = 0.0;
-            for (WeaponMounted m : entity.getWeaponList()) {
-                if (m.getType().hasFlag(WeaponType.F_DIRECT_FIRE)) {
-                    fTons += m.getTonnage();
-                }
-            }
+            // based on tonnage of direct fire weaponry
+            double relevantEquipmentWeight = targetingComputerRelevantEquipmentWeight(entity);
+            double divider = TechConstants.isClan(getTechLevel(entity.getTechLevelYear())) ? 5 : 4;
+            return (int) Math.ceil(relevantEquipmentWeight / divider);
 
-            for (MiscMounted mounted : entity.getMisc()) {
-                if (mounted.getType().hasFlag(MiscType.F_RISC_LASER_PULSE_MODULE)) {
-                    fTons += mounted.getTonnage();
-                }
-            }
-            if (TechConstants.isClan(getTechLevel(entity.getTechLevelYear()))) {
-                return (int) Math.ceil(fTons / 5.0f);
-            }
-            return (int) Math.ceil(fTons / 4.0f);
         } else if (hasFlag(MiscType.F_FERRO_FIBROUS) || hasFlag(MiscType.F_REACTIVE)) {
             if (entity.isClanArmor(1) && !entity.hasPatchworkArmor()) {
                 if ((entity instanceof Mek) && entity.isSuperHeavy()) {
@@ -2427,11 +2399,11 @@ public class MiscType extends EquipmentType {
     // TODO - At some point the "Standard" below needs to be broken out as they
     // all have Separate Tech Advancement information.
 
-    public static MiscType createStandard() {
+    public static StructureType createStandard() {
         // This is not really a single piece of equipment, it is used to
         // identify "standard" internal structure, armor, whatever.
 
-        MiscType misc = new MiscType();
+        StructureType misc = new StructureType(T_STRUCTURE_STANDARD);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_STANDARD);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_STANDARD));
@@ -7834,6 +7806,11 @@ public class MiscType extends EquipmentType {
         misc.cost = 40000;
         misc.flags = misc.flags.or(F_MINESWEEPER, F_TANK_EQUIPMENT, F_SUPPORT_TANK_EQUIPMENT);
         misc.bv = 30;
+        // A Minesweeper is activated or deactivated in the End Phase; only an activated sweeper clears
+        // mines (TO:AUE p.138). Default "On" preserves the prior always-sweep behavior. instantModeSwitch
+        // = false defers the switch to the next turn, matching the rule's End-Phase timing.
+        misc.setModes("On", "Off");
+        misc.instantModeSwitch = false;
         misc.rulesRefs = "138, TO:AUE";
         misc.techAdvancement.setTechBase(TechBase.ALL)
               .setIntroLevel(false)
@@ -8296,11 +8273,10 @@ public class MiscType extends EquipmentType {
 
     public static MiscType createHarJelII() {
         MiscType misc = new MiscType();
-        misc.shortName = "HarJel II";
         misc.name = "HarJel Repair Systems (HarJel II)";
         misc.setInternalName(misc.name);
         misc.addLookupName("HarJel II Self-Repair System");
-        misc.shortName = "Harjel II";
+        misc.shortName = "HarJel II";
         misc.tonnage = 2;
         misc.criticalSlots = 1;
         misc.cost = 240000;
@@ -8327,11 +8303,10 @@ public class MiscType extends EquipmentType {
 
     public static MiscType createHarJelIII() {
         MiscType misc = new MiscType();
-        misc.shortName = "HarJel III";
         misc.name = "HarJel Repair Systems (HarJel III)";
-        misc.addLookupName("HarJel III Self-Repair System");
         misc.setInternalName(misc.name);
-        misc.shortName = "Harjel III";
+        misc.addLookupName("HarJel III Self-Repair System");
+        misc.shortName = "HarJel III";
         misc.tonnage = 3;
         misc.criticalSlots = 2;
         misc.cost = 360000;
@@ -9081,8 +9056,8 @@ public class MiscType extends EquipmentType {
     // Structural Components (Mek)
     // Standard - See note above the Armor Standard (search for createStandard)
 
-    public static MiscType createISEndoSteel() {
-        MiscType misc = new MiscType();
+    public static StructureType createISEndoSteel() {
+        StructureType misc = new StructureType(T_STRUCTURE_ENDO_STEEL);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_STEEL);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_STEEL, false));
@@ -9112,8 +9087,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createISEndoSteelPrototype() {
-        MiscType misc = new MiscType();
+    public static StructureType createISEndoSteelPrototype() {
+        StructureType misc = new StructureType(T_STRUCTURE_ENDO_PROTOTYPE);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_PROTOTYPE);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_PROTOTYPE, false));
@@ -9141,8 +9116,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createCLEndoSteel() {
-        MiscType misc = new MiscType();
+    public static StructureType createCLEndoSteel() {
+        StructureType misc = new StructureType(T_STRUCTURE_ENDO_STEEL);
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_STEEL);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_STEEL, true));
         misc.addLookupName("Clan Endo-Steel");
@@ -9170,8 +9145,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createISCompositeStructure() {
-        MiscType misc = new MiscType();
+    public static StructureType createISCompositeStructure() {
+        StructureType misc = new StructureType(T_STRUCTURE_COMPOSITE);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_COMPOSITE);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_COMPOSITE, false));
@@ -9195,8 +9170,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createISEndoComposite() {
-        MiscType misc = new MiscType();
+    public static StructureType createISEndoComposite() {
+        StructureType misc = new StructureType(T_STRUCTURE_ENDO_COMPOSITE);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_COMPOSITE);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_COMPOSITE, false));
@@ -9222,8 +9197,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createClanEndoComposite() {
-        MiscType misc = new MiscType();
+    public static StructureType createClanEndoComposite() {
+        StructureType misc = new StructureType(T_STRUCTURE_ENDO_COMPOSITE);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_COMPOSITE);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_ENDO_COMPOSITE, true));
@@ -9248,8 +9223,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createReinforcedStructure() {
-        MiscType misc = new MiscType();
+    public static StructureType createReinforcedStructure() {
+        StructureType misc = new StructureType(T_STRUCTURE_REINFORCED);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_REINFORCED);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_REINFORCED));
@@ -9278,8 +9253,8 @@ public class MiscType extends EquipmentType {
         return misc;
     }
 
-    public static MiscType createIndustrialStructure() {
-        MiscType misc = new MiscType();
+    public static StructureType createIndustrialStructure() {
+        StructureType misc = new StructureType(T_STRUCTURE_INDUSTRIAL);
 
         misc.name = EquipmentType.getStructureTypeName(T_STRUCTURE_INDUSTRIAL);
         misc.setInternalName(EquipmentType.getStructureTypeName(T_STRUCTURE_INDUSTRIAL));
@@ -11722,7 +11697,7 @@ public class MiscType extends EquipmentType {
         // TODO this is the equipment that bridging engineers use.
         // Likely needs to be split into a BA version and and Infantry version.
         misc.name = "Infantry Bridge Kit";
-        misc.setInternalName(misc.name);
+        misc.setInternalName(EquipmentTypeLookup.INFANTRY_BRIDGE_KIT);
         misc.tonnage = 0;
         misc.criticalSlots = 0;
         misc.hittable = false;
@@ -11907,5 +11882,20 @@ public class MiscType extends EquipmentType {
             data.put("misc", miscDetails);
         }
         return data;
+    }
+
+    @Override
+    public boolean relevantToTargetingComputer() {
+        return hasFlag(F_RISC_LASER_PULSE_MODULE);
+    }
+
+    /**
+     * @return The total weight of all equipment that is counted into the weight of a targeting computer, TM p.238.
+     */
+    private double targetingComputerRelevantEquipmentWeight(Entity entity) {
+        return entity.getEquipment().stream()
+              .filter(Mounted::relevantToTargetingComputer)
+              .mapToDouble(Mounted::getTonnage)
+              .sum();
     }
 }

@@ -1,7 +1,7 @@
 /*
  * Copyright (C) 2002-2004 Josh Yockey
  * Copyright © 2013 Edward Cullen (eddy@obsessedcomputers.co.uk)
- * Copyright (C) 2002-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2002-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -58,7 +58,9 @@ import megamek.common.equipment.WeaponType;
 import megamek.common.equipment.enums.MiscTypeFlag;
 import megamek.common.exceptions.LocationFullException;
 import megamek.common.units.Aero;
+import megamek.common.units.ConvInfantry;
 import megamek.common.units.Entity;
+import megamek.common.units.EntityMovementMode;
 import megamek.common.units.EntityWeightClass;
 import megamek.common.units.Infantry;
 import megamek.common.units.Mek;
@@ -190,6 +192,26 @@ public class MekFileParser {
      */
     public static void setCanonUnitNames(Vector<String> unitNames) {
         canonUnitNames = unitNames;
+    }
+
+    /**
+     * Tests whether a unit name is on the official canon unit list.
+     * <p>
+     * Callers that hold an {@link megamek.common.units.Entity} usually want {@link
+     * megamek.common.units.Entity#isCanon()} instead. That flag is stamped when the unit is loaded, so it goes stale
+     * the moment an editor renames the unit; ask this method when the name may have changed since the load.
+     * </p>
+     *
+     * @param unitName the unit's short name, as returned by {@code Entity.getShortNameRaw()}
+     *
+     * @return {@code true} if the name is a canon unit
+     */
+    public static boolean isCanonUnitName(String unitName) {
+        if (canonUnitNames == null) {
+            initCanonUnitNames();
+        }
+
+        return Collections.binarySearch(canonUnitNames, unitName) >= 0;
     }
 
     public Entity getEntity() {
@@ -556,7 +578,7 @@ public class MekFileParser {
             }
 
             if (m.getType().hasFlag(MiscType.F_HARJEL) && (m.getLocation() == Mek.LOC_HEAD)) {
-                throw new EntityLoadingException("Unable to load harjel in head for " + ent.getShortName());
+                throw new EntityLoadingException("Unable to load HarJel in head for " + ent.getShortName());
             }
 
             if (m.getType().hasFlag(MiscType.F_MODULAR_ARMOR) &&
@@ -695,23 +717,21 @@ public class MekFileParser {
         ent.addClanCase();
 
         if (ent instanceof BattleArmor) {
-            // now, depending on equipment and chassis, BA might be able to do leg and swarm
+            // now, depending on equipment, chassis, and movement type: BA might be able to do leg and swarm
             // attacks
             if (((BattleArmor) ent).getChassisType() != BattleArmor.CHASSIS_TYPE_QUAD) {
                 int tBasicManipulatorCount = ent.countWorkingMisc(MiscType.F_BASIC_MANIPULATOR);
                 int tArmoredGloveCount = ent.countWorkingMisc(MiscType.F_ARMORED_GLOVE);
                 int tBattleClawCount = ent.countWorkingMisc(MiscType.F_BATTLE_CLAW);
+                boolean isUMUMovement = ent.getMovementMode() == EntityMovementMode.INF_UMU; // BA that uses UMU equipment can't do swarm attacks
                 boolean hasSwarm, hasSwarmStart, hasSwarmStop, hasLegAttack;
                 hasSwarm = hasSwarmStart = hasSwarmStop = hasLegAttack = false;
                 for (Mounted<?> m : ent.getWeaponList()) {
-                    if (m.getType().getInternalName().equals(Infantry.SWARM_WEAPON_MEK)) {
-                        hasSwarm = true;
-                    } else if (m.getType().getInternalName().equals(Infantry.SWARM_MEK)) {
-                        hasSwarmStart = true;
-                    } else if (m.getType().getInternalName().equals(Infantry.STOP_SWARM)) {
-                        hasSwarmStop = true;
-                    } else if (m.getType().getInternalName().equals(Infantry.LEG_ATTACK)) {
-                        hasLegAttack = true;
+                    switch (m.getType().getInternalName()) {
+                        case Infantry.SWARM_WEAPON_MEK -> hasSwarm = !isUMUMovement;
+                        case Infantry.SWARM_MEK -> hasSwarmStart = !isUMUMovement;
+                        case Infantry.STOP_SWARM -> hasSwarmStop = !isUMUMovement;
+                        case Infantry.LEG_ATTACK -> hasLegAttack = true;
                     }
                 }
                 switch (ent.getWeightClass()) {
@@ -719,26 +739,28 @@ public class MekFileParser {
                     case EntityWeightClass.WEIGHT_LIGHT:
                         if ((tArmoredGloveCount > 1) || (tBasicManipulatorCount > 1) || (tBattleClawCount > 0)) {
                             try {
-                                if (!hasSwarmStart) {
-                                    ent.addEquipment(EquipmentType.get(Infantry.SWARM_MEK),
-                                          BattleArmor.LOC_SQUAD,
-                                          false,
-                                          BattleArmor.MOUNT_LOC_NONE,
-                                          false);
-                                }
-                                if (!hasSwarm) {
-                                    ent.addEquipment(EquipmentType.get(Infantry.SWARM_WEAPON_MEK),
-                                          BattleArmor.LOC_SQUAD,
-                                          false,
-                                          BattleArmor.MOUNT_LOC_NONE,
-                                          false);
-                                }
-                                if (!hasSwarmStop) {
-                                    ent.addEquipment(EquipmentType.get(Infantry.STOP_SWARM),
-                                          BattleArmor.LOC_SQUAD,
-                                          false,
-                                          BattleArmor.MOUNT_LOC_NONE,
-                                          false);
+                                if (!isUMUMovement) {
+                                    if (!hasSwarmStart) {
+                                        ent.addEquipment(EquipmentType.get(Infantry.SWARM_MEK),
+                                              BattleArmor.LOC_SQUAD,
+                                              false,
+                                              BattleArmor.MOUNT_LOC_NONE,
+                                              false);
+                                    }
+                                    if (!hasSwarm) {
+                                        ent.addEquipment(EquipmentType.get(Infantry.SWARM_WEAPON_MEK),
+                                              BattleArmor.LOC_SQUAD,
+                                              false,
+                                              BattleArmor.MOUNT_LOC_NONE,
+                                              false);
+                                    }
+                                    if (!hasSwarmStop) {
+                                        ent.addEquipment(EquipmentType.get(Infantry.STOP_SWARM),
+                                              BattleArmor.LOC_SQUAD,
+                                              false,
+                                              BattleArmor.MOUNT_LOC_NONE,
+                                              false);
+                                    }
                                 }
                                 if (!hasLegAttack) {
                                     ent.addEquipment(EquipmentType.get(Infantry.LEG_ATTACK),
@@ -755,26 +777,28 @@ public class MekFileParser {
                     case EntityWeightClass.WEIGHT_MEDIUM:
                         if ((tBasicManipulatorCount > 1) || (tBattleClawCount > 0)) {
                             try {
-                                if (!hasSwarmStart) {
-                                    ent.addEquipment(EquipmentType.get(Infantry.SWARM_MEK),
-                                          BattleArmor.LOC_SQUAD,
-                                          false,
-                                          BattleArmor.MOUNT_LOC_NONE,
-                                          false);
-                                }
-                                if (!hasSwarm) {
-                                    ent.addEquipment(EquipmentType.get(Infantry.SWARM_WEAPON_MEK),
-                                          BattleArmor.LOC_SQUAD,
-                                          false,
-                                          BattleArmor.MOUNT_LOC_NONE,
-                                          false);
-                                }
-                                if (!hasSwarmStop) {
-                                    ent.addEquipment(EquipmentType.get(Infantry.STOP_SWARM),
-                                          BattleArmor.LOC_SQUAD,
-                                          false,
-                                          BattleArmor.MOUNT_LOC_NONE,
-                                          false);
+                                if (!isUMUMovement) {
+                                    if (!hasSwarmStart) {
+                                        ent.addEquipment(EquipmentType.get(Infantry.SWARM_MEK),
+                                            BattleArmor.LOC_SQUAD,
+                                            false,
+                                            BattleArmor.MOUNT_LOC_NONE,
+                                            false);
+                                    }
+                                    if (!hasSwarm) {
+                                        ent.addEquipment(EquipmentType.get(Infantry.SWARM_WEAPON_MEK),
+                                            BattleArmor.LOC_SQUAD,
+                                            false,
+                                            BattleArmor.MOUNT_LOC_NONE,
+                                            false);
+                                    }
+                                    if (!hasSwarmStop) {
+                                        ent.addEquipment(EquipmentType.get(Infantry.STOP_SWARM),
+                                            BattleArmor.LOC_SQUAD,
+                                            false,
+                                            BattleArmor.MOUNT_LOC_NONE,
+                                            false);
+                                    }
                                 }
                                 if (!hasLegAttack) {
                                     ent.addEquipment(EquipmentType.get(Infantry.LEG_ATTACK),
@@ -796,20 +820,12 @@ public class MekFileParser {
             }
         }
         // physical attacks for conventional infantry
-        else if (ent instanceof Infantry) {
-            TestInfantry.adaptAntiMekAttacks((Infantry) ent);
+        else if (ent instanceof ConvInfantry infantry) {
+            TestInfantry.adaptAntiMekAttacks(infantry);
         }
 
         // Check if it's canon; if it is, mark it as such.
-        ent.setCanon(false);// Guilty until proven innocent
-        if (canonUnitNames == null) {
-            initCanonUnitNames();
-        }
-
-        int index = Collections.binarySearch(canonUnitNames, ent.getShortNameRaw());
-        if (index >= 0) {
-            ent.setCanon(true);
-        }
+        ent.setCanon(isCanonUnitName(ent.getShortNameRaw()));
         ent.initMilitary();
         linkDumpers(ent);
     }
@@ -830,14 +846,17 @@ public class MekFileParser {
               .stream()
               .filter(mounted -> mounted.is(EquipmentTypeLookup.CARGO))
               .collect(Collectors.toList());
-        cargos.forEach(cargo -> cargo.setLinkedBy(null));
+        for (Mounted<?> cargo : cargos) {
+            if (cargo.getLinkedBy() != null) {
+                cargo.getLinkedBy().setLinked(null);
+            }
+        }
 
         for (Mounted<?> dumper : dumpers) {
             dumper.setLinked(null);
             for (Mounted<?> cargo : cargos) {
                 if ((cargo.getLinkedBy() == null) && (cargo.getLocation() == dumper.getLocation())) {
                     dumper.setLinked(cargo);
-                    cargo.setLinkedBy(dumper);
                     break;
                 }
             }

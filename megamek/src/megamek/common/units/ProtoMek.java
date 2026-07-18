@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2003, 2004 Ben Mazur (bmazur@sev.org)
- * Copyright (C) 2003-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2003-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -294,6 +294,9 @@ public class ProtoMek extends Entity {
             }
         }
 
+        // Improved Magnetic Pulse (iATM IMP) missile movement reduction (IO IMP rules)
+        mp = Math.max(0, mp - getImpMpReduction());
+
         return Math.max(mp, 0);
     }
 
@@ -417,9 +420,10 @@ public class ProtoMek extends Entity {
     }
 
     @Override
-    protected void addSystemTechAdvancement(CompositeTechLevel ctl) {
+    protected void addSystemTechAdvancement(CompositeTechLevel techLevel) {
         if (interfaceCockpit) {
-            ctl.addComponent(TA_INTERFACE_COCKPIT);
+            techLevel.addComponent(TA_INTERFACE_COCKPIT,
+                  Messages.getString("CompositeTechLevel.component.interfaceCockpit"));
         }
     }
 
@@ -482,6 +486,9 @@ public class ProtoMek extends Entity {
                 default:
             }
         }
+
+        // Improved Magnetic Pulse (iATM IMP) missile movement reduction (IO IMP rules)
+        jump = Math.max(0, jump - getImpMpReduction());
 
         return mpCalculationSetting.ignoreGravity() ? jump : Math.min(applyGravityEffectsOnMP(jump), jump);
     }
@@ -949,11 +956,6 @@ public class ProtoMek extends Entity {
     }
 
     @Override
-    public int getMaxElevationChange() {
-        return 1;
-    }
-
-    @Override
     public int getMaxElevationDown(int currElevation) {
         // Gliders have a maximum elevation of 12 over the surface terrain.
         if ((currElevation > 0) && (getMovementMode() == EntityMovementMode.WIGE)) {
@@ -1084,8 +1086,8 @@ public class ProtoMek extends Entity {
     }
 
     /**
-     * ProtoMeks have EI built-in per IO:AE p.69, but it is only active when neural interface rules are enabled
-     * (Pilot Abilities Only or Full Tracking mode). When Off, ProtoMeks behave as standard TW units.
+     * ProtoMeks have EI built-in per IO:AE p.69, but it is only active when neural interface rules are enabled (Pilot
+     * Abilities Only or Full Tracking mode). When Off, ProtoMeks behave as standard TW units.
      *
      * @return true if neural interface rules are enabled, false otherwise
      */
@@ -1095,9 +1097,9 @@ public class ProtoMek extends Entity {
     }
 
     /**
-     * ProtoMeks have EI built-in and always active unless the head is damaged. Unlike other units,
-     * ProtoMek pilots don't need the EI Implant option - they are neurally connected by default
-     * per IO:AE p.69. Returns false if neural interface rules are disabled (Off mode).
+     * ProtoMeks have EI built-in and always active unless the head is damaged. Unlike other units, ProtoMek pilots
+     * don't need the EI Implant option - they are neurally connected by default per IO:AE p.69. Returns false if neural
+     * interface rules are disabled (Off mode).
      *
      * @return true if neural interface is enabled and head is undamaged, false otherwise
      */
@@ -1147,11 +1149,6 @@ public class ProtoMek extends Entity {
     }
 
     @Override
-    public boolean isNuclearHardened() {
-        return true;
-    }
-
-    @Override
     public void setGrappled(int id, boolean attacker) {
         grappled_id = id;
         isGrappleAttacker = attacker;
@@ -1188,11 +1185,6 @@ public class ProtoMek extends Entity {
     }
 
     @Override
-    public int getTotalCommGearTons() {
-        return 0;
-    }
-
-    @Override
     public PilotingRollData checkSkid(EntityMovementType moveType, Hex prevHex, EntityMovementType overallMoveType,
           MoveStep prevStep, MoveStep currStep, int prevFacing, int curFacing, Coords lastPos, Coords curPos,
           boolean isInfantry, int distance) {
@@ -1206,10 +1198,18 @@ public class ProtoMek extends Entity {
             return new PilotingRollData(getId(), TargetRoll.AUTOMATIC_FAIL, "Landing with destroyed legs.");
         } else if (!getCrew().isActive()) {
             return new PilotingRollData(getId(), TargetRoll.AUTOMATIC_FAIL, "Landing incapacitated pilot.");
-        } else if (getRunMP() < 4) {
-            return new PilotingRollData(getId(), 8, "Forced landing with insufficient thrust.");
         } else {
-            return new PilotingRollData(getId(), 4, "Attempting to land");
+            PilotingRollData roll;
+            if (getRunMP() < 4) {
+                roll = new PilotingRollData(getId(), 8, "Forced landing with insufficient thrust.");
+            } else {
+                roll = new PilotingRollData(getId(), 4, "Attempting to land");
+            }
+
+            if (hasAbility(OptionsConstants.PILOT_WIND_WALKER) && PilotSPAHelper.isWindWalkerValid(this)) {
+                roll.addModifier(-1, "Wind Walker SPA");
+            }
+            return roll;
         }
     }
 
