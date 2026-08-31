@@ -181,26 +181,26 @@ public final class Player extends TurnOrdered {
     }
 
     public boolean hasMinefields() {
-    	boolean hasMinefields = false;
-    	
-    	for (int minefieldIndex = 0; minefieldIndex < Minefield.TYPE_SIZE; minefieldIndex++) {
-    		if (minefieldCounts[minefieldIndex] > 0) {
-    			hasMinefields = true;
-    			break;
-    		}
-    	}
-    	
+        boolean hasMinefields = false;
+
+        for (int minefieldIndex = 0; minefieldIndex < Minefield.TYPE_SIZE; minefieldIndex++) {
+            if (minefieldCounts[minefieldIndex] > 0) {
+                hasMinefields = true;
+                break;
+            }
+        }
+
         return hasMinefields ||
               (numFortifiedHexes > 0) ||
               !getGroundObjectsToPlace().isEmpty();
     }
-    
+
     /**
      * Given a minefield type from one of the TYPE_[MINEFIELDTYPE] constants in Minefield.java
      * and a count (preferably more than 0), set the count of that type of mine for this player.
      */
     public void setMinefieldCount(int minefieldType, int count) {
-    	minefieldCounts[minefieldType] = count;
+        minefieldCounts[minefieldType] = count;
     }
 
     public void setNbrMFConventional(int nbrMF) {
@@ -208,31 +208,31 @@ public final class Player extends TurnOrdered {
     }
 
     public void setNbrMFCommand(int nbrMF) {
-    	minefieldCounts[Minefield.TYPE_COMMAND_DETONATED] = nbrMF;
+        minefieldCounts[Minefield.TYPE_COMMAND_DETONATED] = nbrMF;
     }
 
     public void setNbrMFVibra(int nbrMF) {
-    	minefieldCounts[Minefield.TYPE_VIBRABOMB] = nbrMF;
+        minefieldCounts[Minefield.TYPE_VIBRABOMB] = nbrMF;
     }
 
     public void setNbrMFActive(int nbrMF) {
-    	minefieldCounts[Minefield.TYPE_ACTIVE] = nbrMF;
+        minefieldCounts[Minefield.TYPE_ACTIVE] = nbrMF;
     }
 
     public void setNbrMFInferno(int nbrMF) {
-    	minefieldCounts[Minefield.TYPE_INFERNO] = nbrMF;
+        minefieldCounts[Minefield.TYPE_INFERNO] = nbrMF;
     }
-    
+
     public void setNbrMFEMP(int nbrMF) {
-    	minefieldCounts[Minefield.TYPE_EMP] = nbrMF;
+        minefieldCounts[Minefield.TYPE_EMP] = nbrMF;
     }
-    
+
     /**
      * Given a minefield type from one of the TYPE_[MINEFIELDTYPE] constants in Minefield.java
      * returns how many mines of that type this player has
      */
     public int getMinefieldCount(int minefieldType) {
-    	return minefieldCounts[minefieldType];
+        return minefieldCounts[minefieldType];
     }
 
     public int getNbrMFConventional() {
@@ -309,6 +309,14 @@ public final class Player extends TurnOrdered {
 
     public void setTeam(int team) {
         this.team = team;
+    }
+
+    public String getTeamName() {
+        if (getTeam() <= TEAM_NONE) {
+            return "No Team";
+        }
+
+        return "Team " + getTeam();
     }
 
     public boolean isDone() {
@@ -789,7 +797,7 @@ public final class Player extends TurnOrdered {
             if (object instanceof Entity entity && entity.getOwner().equals(this)) {
                 if (isActiveForCommandBonus(entity)) {
                     if (entity.hasCommandConsoleBonus() || entity.getCrew().hasActiveTechOfficer()) {
-                        return 2;
+                        return Game.rulesManager.getRulesEquipment().getCommandConsoleBonus();
                     }
                 }
             }
@@ -1008,15 +1016,12 @@ public final class Player extends TurnOrdered {
     }
 
     public String getColoredPlayerNameWithTeam() {
-        if (team == -1) {
-            team = 0;
-        }
         return "<B><font color='" +
               getColour().getHexString(0x00F0F0F0) +
               "'>" +
               getName() +
               " (" +
-              TEAM_NAMES[team] +
+              getTeamName() +
               ")</font></B>";
     }
 
@@ -1083,6 +1088,10 @@ public final class Player extends TurnOrdered {
         copy.minefieldCounts = Arrays.copyOf(minefieldCounts, Minefield.TYPE_SIZE);
 
         copy.artyAutoHitHexes = new ArrayList<>(artyAutoHitHexes);
+
+        // without this, player updates sent to OTHER clients (which are sent as redacted copies) lose the
+        // ground objects, so designated victory hexes would never show up for anyone but their owner
+        copy.groundObjectsToPlace = new ArrayList<>(groundObjectsToPlace);
 
         copy.initialEntityCount = initialEntityCount;
         copy.initialBV = initialBV;

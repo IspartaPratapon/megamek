@@ -52,6 +52,7 @@ import megamek.common.enums.TechBase;
 import megamek.common.enums.TechRating;
 import megamek.common.equipment.*;
 import megamek.common.exceptions.LocationFullException;
+import megamek.common.game.Game;
 import megamek.common.options.OptionsConstants;
 import megamek.common.planetaryConditions.Atmosphere;
 import megamek.common.planetaryConditions.PlanetaryConditions;
@@ -626,8 +627,7 @@ public class BattleArmor extends Infantry {
         }
 
         if ((aimedLocation != LOC_NONE) && !aimingMode.isNone()) {
-            int roll = Compute.d6(2);
-            if ((5 < roll) && (roll < 9)) {
+            if (Game.rulesManager.getRulesTarget().checkAimedLocation()) {
                 return new HitData(aimedLocation, side == ToHitData.SIDE_REAR, true);
             }
         }
@@ -1326,12 +1326,16 @@ public class BattleArmor extends Infantry {
      *
      */
     public boolean hasActiveProbe() {
-        for (Mounted<?> equip : getMisc()) {
-            if (equip.getType().hasFlag(MiscType.F_BAP)
-                  && !(equip.getType().getInternalName()
-                  .equals(Sensor.IS_IMPROVED)
-                  || equip.getType()
-                  .getInternalName().equals(Sensor.CL_IMPROVED))) {
+        for (MiscMounted equip : getMisc()) {
+            MiscType miscType = equip.getType();
+            if ((miscType == null) || !miscType.hasFlag(MiscType.F_BAP)) {
+                continue;
+            }
+            String internalName = miscType.getInternalName();
+            boolean isImprovedSensors = internalName.equals(Sensor.IS_IMPROVED)
+                  || internalName.equals(Sensor.CL_IMPROVED);
+            // A probe switched to "Off" is not an active probe (activation/deactivation rules)
+            if (!isImprovedSensors && !equip.isModeTurnedOff()) {
                 return true;
             }
         }

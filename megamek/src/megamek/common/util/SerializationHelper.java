@@ -37,11 +37,13 @@ import com.thoughtworks.xstream.XStream;
 import com.thoughtworks.xstream.converters.Converter;
 import com.thoughtworks.xstream.converters.MarshallingContext;
 import com.thoughtworks.xstream.converters.UnmarshallingContext;
+import com.thoughtworks.xstream.converters.collections.CollectionConverter;
 import com.thoughtworks.xstream.io.HierarchicalStreamReader;
 import com.thoughtworks.xstream.io.HierarchicalStreamWriter;
 import megamek.common.TargetRollModifier;
 import megamek.common.board.Board;
 import megamek.common.board.BoardLocation;
+import megamek.server.victory.VictoryPointTracker;
 import megamek.common.board.Coords;
 import megamek.common.board.CubeCoords;
 import megamek.common.equipment.INarcPod;
@@ -49,6 +51,7 @@ import megamek.common.equipment.Mounted;
 import megamek.common.equipment.NarcPod;
 import megamek.common.equipment.Sensor;
 import megamek.common.equipment.Transporter;
+import megamek.common.game.Game;
 import megamek.common.game.GameTurn;
 import megamek.common.game.InitiativeBonusBreakdown;
 import megamek.common.interfaces.ITechnology;
@@ -61,8 +64,11 @@ import megamek.common.units.EntityMovementMode;
 import megamek.common.units.HeatBreakdown;
 import megamek.common.units.IBuilding;
 import megamek.common.units.InfantryMount;
+import megamek.common.units.Mek;
 import megamek.common.weapons.handlers.AttackHandler;
 import megamek.server.victory.VictoryCondition;
+
+import java.util.ArrayList;
 
 /**
  * Class that off-loads serialization related code from Server.java
@@ -109,6 +115,18 @@ public class SerializationHelper {
      */
     public static XStream getLoadSaveGameXStream() {
         XStream xStream = getSaveGameXStream();
+
+        // Mek heat sink activation used to be a pair of counter fields; it is now tracked per mount via
+        // equipment modes (activation/deactivation rules), and the fields no longer exist. Save games written
+        // before that change still contain the elements, and this XStream setup rejects unknown elements, so
+        // they are explicitly omitted to keep those saves loading.
+        xStream.omitField(Mek.class, "sinksOn");
+        xStream.omitField(Mek.class, "sinksOnNextRound");
+        xStream.aliasField("pendingCharges", Game.class, "pendingDisplacementAttacks");
+        xStream.aliasField("pilotRolls", Game.class, "pilotingRolls");
+        
+        xStream.registerLocalConverter(Game.class, "pilotingRolls", new CollectionConverter(xStream.getMapper(),
+              ArrayList.class));
 
         xStream.registerConverter(new Converter() {
             @Override
@@ -439,6 +457,64 @@ public class SerializationHelper {
                 }
                 if (coords != null && boardId >= Board.BOARD_NONE) {
                     return new BoardLocation(coords, boardId, isNoLocation);
+                } else {
+                    return null;
+                }
+            }
+
+            @Override
+            public void marshal(Object object, HierarchicalStreamWriter writer, MarshallingContext context) {
+                // Unused here
+            }
+        });
+
+        // Necessary because XStream 1.4.x cannot deserialize records natively. VictoryPointAward is the
+        // award log entry of the VictoryPointTracker stored in the game's victory context, so without this
+        // converter a save made after any victory points were scored fails to load.
+        xStream.registerConverter(new Converter() {
+            @Override
+            public boolean canConvert(Class cls) {
+                return (cls == VictoryPointTracker.VictoryPointAward.class);
+            }
+
+            @Override
+            public Object unmarshal(HierarchicalStreamReader reader, UnmarshallingContext context) {
+                int gameRound = 0;
+                VictoryPointTracker.Recipient recipient = null;
+                int recipientId = -1;
+                int points = 0;
+                String reason = "";
+                try {
+                    while (reader.hasMoreChildren()) {
+                        reader.moveDown();
+                        switch (reader.getNodeName()) {
+                            case "gameRound":
+                                gameRound = Integer.parseInt(reader.getValue());
+                                break;
+                            case "recipient":
+                                recipient = VictoryPointTracker.Recipient.valueOf(reader.getValue());
+                                break;
+                            case "recipientId":
+                                recipientId = Integer.parseInt(reader.getValue());
+                                break;
+                            case "points":
+                                points = Integer.parseInt(reader.getValue());
+                                break;
+                            case "reason":
+                                reason = reader.getValue();
+                                break;
+                            default:
+                                // Unknown node, or <hash>
+                                break;
+                        }
+                        reader.moveUp();
+                    }
+                } catch (IllegalArgumentException exception) {
+                    return null;
+                }
+                if (recipient != null) {
+                    return new VictoryPointTracker.VictoryPointAward(gameRound, recipient, recipientId, points,
+                          reason);
                 } else {
                     return null;
                 }

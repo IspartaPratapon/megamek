@@ -33,7 +33,6 @@
 package megamek.client.ui.panels.phaseDisplay;
 
 import java.awt.event.ActionEvent;
-import java.awt.event.MouseEvent;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -463,17 +462,8 @@ public class PreEndDeclarationsDisplay extends AttackPhaseDisplay {
         //if (event.getCoords() != null) {
         //    clientgui.getBoardView().cursor(event.getCoords());
         //}
-        if (clientgui.getClient().isMyTurn()
-              && (event.getButton() == MouseEvent.BUTTON1)) {
-            if (event.getType() == BoardViewEvent.BOARD_HEX_DRAGGED) {
-                if (!event.getCoords().equals(
-                      event.getBoardView().getLastCursor())) {
-                    event.getBoardView().cursor(event.getCoords());
-                }
-            } else if (event.getType() == BoardViewEvent.BOARD_HEX_CLICKED) {
-                event.getBoardView().select(event.getCoords());
-            }
-        }
+        // This display has no torso twist, so the shift key never suppresses the selection.
+        applyHexMouseAction(event, false);
     }
 
     @Override
@@ -653,13 +643,28 @@ public class PreEndDeclarationsDisplay extends AttackPhaseDisplay {
     }
 
     /**
-     * Checks if the local player has any Nova CEWS units.
+     * Checks if the local player has any Nova CEWS units whose CEWS is currently functioning. A Nova the player has
+     * switched to "Off" cannot be reconfigured (the button grays out), though it keeps its network membership and
+     * rejoins when switched back on.
      */
     private boolean hasNovaUnits() {
         int localPlayerId = localPlayerId();
-        return game.getEntitiesVector().stream()
-              .filter(entity -> entity.getOwnerId() == localPlayerId)
-              .anyMatch(Entity::hasNovaCEWS);
+        boolean hasSwitchedOffNova = false;
+        for (Entity entity : game.getEntitiesVector()) {
+            if (entity.getOwnerId() != localPlayerId) {
+                continue;
+            }
+            if (entity.hasActiveNovaCEWS()) {
+                return true;
+            }
+            if (entity.hasNovaCEWS()) {
+                hasSwitchedOffNova = true;
+            }
+        }
+        if (hasSwitchedOffNova) {
+            LOGGER.debug("[PreEnd] Nova network button disabled - all of the player's Nova CEWS are switched off");
+        }
+        return false;
     }
 
     private void setNovaNetworkEnabled(boolean enabled) {

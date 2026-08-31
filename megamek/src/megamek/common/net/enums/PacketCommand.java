@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2022-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -56,6 +56,13 @@ public enum PacketCommand {
     /** A Server to Client packet instructing a Princess Client to replace its settings. */
     CHANGE_PRINCESS_SETTINGS,
 
+    /**
+     * A Princess Client reporting to the Server which players it currently considers dishonored (C -> S), or the Server
+     * relaying one bot's dishonored-players list to all Clients (S -> C). Lets Clients warn a human before an action
+     * that would newly dishonor them, without guessing at a remote bot's honor state.
+     */
+    PRINCESS_DISHONORED,
+
     /** A packet setting a Client's ready status (S -> C) or updating the Server on the Client's status (C -> S). */
     PLAYER_READY,
 
@@ -96,6 +103,7 @@ public enum PacketCommand {
     ENTITY_WORDER_UPDATE,
     ENTITY_ASSIGN,
     ENTITY_MODE_CHANGE,
+    ENTITY_CHARGE_CHANGE,
     ENTITY_AMMO_CHANGE,
     ENTITY_SENSOR_CHANGE,
     ENTITY_SINKS_CHANGE,
@@ -248,7 +256,36 @@ public enum PacketCommand {
      * A Server to Client packet carrying the current state of all player-controlled industrial elevators
      * (platform levels, call queues) so clients can render platforms and validate elevator moves.
      */
-    UPDATE_INDUSTRIAL_ELEVATORS;
+    UPDATE_INDUSTRIAL_ELEVATORS,
+
+    /**
+     * A Client to Server packet requesting that the server build the game board from the current map settings
+     * during the lobby and broadcast it to all clients, so that everyone sees the battlefield that will actually
+     * be played before the game starts.
+     */
+    LOBBY_GENERATE_BOARD,
+
+    /**
+     * A Client to Server packet connecting a tractor and an ordered list of trailers into a train in one operation.
+     * Carries the tractor id and the trailer ids, ordered front to back. The server validates the whole chain and
+     * applies it in full or not at all, so a rejected request leaves every unit unattached.
+     */
+    ENTITY_BUILD_TRAIN,
+
+    /**
+     * A Client to Server packet carrying a Game Master's edit of one or more hexes: the hexes to change and the
+     * terrain they should end up holding. Sent instead of a chat command because an edit of a whole hex, across
+     * several hexes, is more than a command line can carry. The server accepts it only from a Game Master, and
+     * validates every hex before changing any of them.
+     */
+    HEX_EDIT,
+
+    /**
+     * A Client to Server packet carrying a Game Master's edit of the building in one hex: what should be standing
+     * there when the edit is done. The same packet puts a building where there was none, changes the one that is
+     * there and takes it away; the server works out which by looking at the hex. Accepted only from a Game Master.
+     */
+    BUILDING_EDIT;
     //endregion Enum Declarations
 
     //region Boolean Comparison Methods

@@ -53,10 +53,12 @@ import megamek.client.ui.dialogs.phaseDisplay.TargetChoiceDialog;
 import megamek.client.ui.dialogs.phaseDisplay.TriggerAPPodDialog;
 import megamek.client.ui.dialogs.phaseDisplay.TriggerBPodDialog;
 import megamek.client.ui.dialogs.phaseDisplay.VibrabombSettingDialog;
+import megamek.client.ui.util.KeyBindReceiver;
 import megamek.client.ui.util.KeyCommandBind;
 import megamek.client.ui.util.MegaMekController;
 import megamek.client.ui.widget.MegaMekButton;
 import megamek.client.ui.widget.MekPanelTabStrip;
+import megamek.common.CalledShot;
 import megamek.common.Hex;
 import megamek.common.HexTarget;
 import megamek.common.IdealHex;
@@ -97,6 +99,12 @@ import megamek.logging.MMLogger;
 public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionListener {
     private final static MMLogger logger = MMLogger.create(FiringDisplay.class);
 
+    /**
+     * Dedicated diagnostic logger for called shots, silent unless enabled in log4j2.xml. Shared with the pointblank
+     * shot display, which inherits the called shot handling.
+     */
+    protected final static MMLogger CALLED_SHOT_LOGGER = MMLogger.create("megamek.feature.CalledShot");
+
     @Serial
     private static final long serialVersionUID = -5586388490027013723L;
 
@@ -129,7 +137,8 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
         FIRE_ACTIVATE_SPA("fireActivateSPA"),
         FIRE_RHS("fireRHS"),
         FIRE_SUICIDE_IMPLANTS("fireSuicideImplants"),
-        FIRE_MORE("fireMore");
+        FIRE_MORE("fireMore"),
+        FIRE_CHARGE("fireCharge");
 
         final String cmd;
 
@@ -217,6 +226,9 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
                     result += "&nbsp;&nbsp;" + msg_next + ": " + KeyCommandBind.getDesc(KeyCommandBind.NEXT_MODE);
                     result += "&nbsp;&nbsp;" + msg_previous + ": " + KeyCommandBind.getDesc(KeyCommandBind.PREV_MODE);
                     break;
+                case FIRE_CALLED:
+                    result = calledShotHotKeyDesc();
+                    break;
                 case FIRE_CANCEL:
                     result = "<BR>";
                     result += "&nbsp;&nbsp;" + KeyCommandBind.getDesc(KeyCommandBind.CANCEL);
@@ -227,6 +239,24 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
 
             return result;
         }
+    }
+
+    /**
+     * Returns the tooltip fragment listing the four called shot direction binds. Shared with the pointblank shot
+     * display, which has its own copy of the firing commands.
+     */
+    static String calledShotHotKeyDesc() {
+        String result = "<BR>";
+        result += "&nbsp;&nbsp;" + Messages.getString("FiringDisplay.calledShotHigh") + ": "
+              + KeyCommandBind.getDesc(KeyCommandBind.CALLED_SHOT_HIGH);
+        result += "&nbsp;&nbsp;" + Messages.getString("FiringDisplay.calledShotLow") + ": "
+              + KeyCommandBind.getDesc(KeyCommandBind.CALLED_SHOT_LOW);
+        result += "<BR>";
+        result += "&nbsp;&nbsp;" + Messages.getString("FiringDisplay.calledShotLeft") + ": "
+              + KeyCommandBind.getDesc(KeyCommandBind.CALLED_SHOT_LEFT);
+        result += "&nbsp;&nbsp;" + Messages.getString("FiringDisplay.calledShotRight") + ": "
+              + KeyCommandBind.getDesc(KeyCommandBind.CALLED_SHOT_RIGHT);
+        return result;
     }
 
     // buttons
@@ -301,7 +331,19 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
     }
 
     private boolean shouldPerformFireKeyCommand() {
-        return shouldReceiveKeyCommands() && buttons.get(FiringCommand.FIRE_FIRE).isEnabled();
+        return shouldReceiveKeyCommands() && isFireAllowed();
+    }
+
+    /**
+     * The called shot binds must respect the same gate as the Called button, otherwise a keypress would change called
+     * shots in games where the TacOps called shots option is switched off.
+     */
+    protected boolean shouldPerformCalledShotKeyCommand() {
+        boolean receiving = shouldReceiveKeyCommands();
+        boolean calledEnabled = buttons.get(FiringCommand.FIRE_CALLED).isEnabled();
+        CALLED_SHOT_LOGGER.debug("[CalledShot] {} gate: receivingKeyCommands={} calledButtonEnabled={}",
+              getClass().getSimpleName(), receiving, calledEnabled);
+        return receiving && calledEnabled;
     }
 
     protected void twistLeft() {
@@ -372,7 +414,25 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
         controller.registerCommandAction(KeyCommandBind.VIEW_ACTING_UNIT, this, this::viewActingUnit);
         controller.registerCommandAction(KeyCommandBind.NEXT_MODE, this, () -> changeMode(true));
         controller.registerCommandAction(KeyCommandBind.PREV_MODE, this, () -> changeMode(false));
+
+        registerCalledShotKeyCommands(controller, this::shouldPerformCalledShotKeyCommand);
+
         controller.registerCommandAction(KeyCommandBind.CANCEL, this::shouldPerformClearKeyCommand, this::clear);
+    }
+
+    /**
+     * Registers the four called shot direction binds. Shared with the pointblank shot display, which gates them on its
+     * own turn check.
+     */
+    protected void registerCalledShotKeyCommands(MegaMekController controller, KeyBindReceiver shouldPerform) {
+        controller.registerCommandAction(KeyCommandBind.CALLED_SHOT_HIGH, shouldPerform,
+              () -> setCalledShot(CalledShot.CALLED_HIGH));
+        controller.registerCommandAction(KeyCommandBind.CALLED_SHOT_LOW, shouldPerform,
+              () -> setCalledShot(CalledShot.CALLED_LOW));
+        controller.registerCommandAction(KeyCommandBind.CALLED_SHOT_LEFT, shouldPerform,
+              () -> setCalledShot(CalledShot.CALLED_LEFT));
+        controller.registerCommandAction(KeyCommandBind.CALLED_SHOT_RIGHT, shouldPerform,
+              () -> setCalledShot(CalledShot.CALLED_RIGHT));
     }
 
     @Override
@@ -526,7 +586,7 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
                 setRotateTurretEnabled(false);
                 setRotateRearTurretEnabled(false);
                 setStrafeEnabled(false);
-                clientgui.getUnitDisplay().wPan.setToHit("Hidden units are only allowed to spot!");
+                clientgui.getUnitDisplay().wPan.setToHit(Messages.getString("FiringDisplay.HiddenUnitMaySpot"));
             }
         } else {
             logger.error("Tried to select non-existent entity {}", en);
@@ -638,6 +698,7 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
         setFireClearWeaponJamEnabled(false);
         setFireExtinguishEnabled(false);
         setStrafeEnabled(false);
+        setFireChargeLevelEnabled(false);
     }
 
     /**
@@ -686,28 +747,92 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
     }
 
     /**
+     * Charge Mode - Adds a Charge Mode Change to the current Attack Action
+     */
+    protected void changeChargeLevel() {
+        WeaponMounted weaponMounted = clientgui.getUnitDisplay().wPan.getSelectedWeapon();
+
+        // Do nothing we have no unit selected or no weapon selected or if the weapon is not a bombast laser
+        if (currentEntity() == null || weaponMounted == null || !weaponMounted.getType().hasFlag(WeaponType.F_BOMBAST_LASER)) {
+            return;
+        }
+        
+        // send change to the server
+        int nChargeLevel = weaponMounted.switchChargeLevel();
+        
+        clientgui.getClient().sendChargeLevelChange(weaponMounted.getEntity().getId(), weaponMounted.getEquipmentNum(),
+              nChargeLevel);
+
+        // notify the player
+        clientgui.systemMessage(Messages.getString("FiringDisplay.switched", weaponMounted.getName(),
+                  weaponMounted.getChargeState().getDescription()));
+        
+        updateTarget();
+        clientgui.getUnitDisplay().wPan.displayMek(currentEntity());
+        clientgui.getUnitDisplay().wPan.selectWeapon(weaponMounted);
+    }
+
+    /**
      * Called Shots - changes the current called shots selection
      */
     protected void changeCalled() {
-        int wn = clientgui.getUnitDisplay().wPan.getSelectedWeaponNum();
-
-        // Do nothing we have no unit selected.
-        if (currentEntity() == null) {
+        int weaponNum = clientgui.getUnitDisplay().wPan.getSelectedWeaponNum();
+        Mounted<?> mounted = selectedEquipment(weaponNum);
+        if (mounted == null) {
             return;
         }
 
-        Mounted<?> m = currentEntity().getEquipment(wn);
-        if (m == null) {
+        applyCalledShot(weaponNum, mounted.getCalledShot().switchCalledShot());
+    }
+
+    /**
+     * Called Shots - sets the called shot of the selected weapon to the given location instead of cycling to it.
+     * Pressing the keybind for the location that is already selected clears the called shot, so all five states are
+     * reachable from the four direction binds.
+     *
+     * @param calledShot one of the {@link CalledShot} CALLED_ constants, e.g. {@link CalledShot#CALLED_HIGH}
+     */
+    protected void setCalledShot(int calledShot) {
+        int weaponNum = clientgui.getUnitDisplay().wPan.getSelectedWeaponNum();
+        Mounted<?> mounted = selectedEquipment(weaponNum);
+        if (mounted == null) {
+            CALLED_SHOT_LOGGER.debug("[CalledShot] no weapon to change: currentEntity={} selectedWeaponNum={}",
+                  (currentEntity() == null) ? "none" : currentEntity().getShortName(), weaponNum);
             return;
         }
 
-        // send change to the server
-        m.getCalledShot().switchCalledShot();
-        clientgui.getClient().sendCalledShotChange(currentEntity, wn);
+        CalledShot currentCall = mounted.getCalledShot();
+        int previousCall = currentCall.getCall();
+        int newCall = (previousCall == calledShot) ? CalledShot.CALLED_NONE : calledShot;
+        currentCall.setCall(newCall);
+        CALLED_SHOT_LOGGER.debug("[CalledShot] {} weapon {} ({}): requested={} previous={} new={}",
+              currentEntity().getShortName(), weaponNum, mounted.getName(), calledShot,
+              previousCall, newCall);
+
+        applyCalledShot(weaponNum, newCall);
+    }
+
+    /**
+     * Returns the equipment with the given number on the current unit.
+     *
+     * @param weaponNum the equipment number selected in the unit display weapon list
+     *
+     * @return the equipment, or {@code null} when there is no current unit or it has no such equipment
+     */
+    private @Nullable Mounted<?> selectedEquipment(int weaponNum) {
+        return (currentEntity() == null) ? null : currentEntity().getEquipment(weaponNum);
+    }
+
+    /**
+     * Sends the already-applied called shot to the server and refreshes the weapon display so the new call and its
+     * to-hit are shown.
+     */
+    private void applyCalledShot(int weaponNum, int newCall) {
+        clientgui.getClient().sendCalledShotChange(currentEntity, weaponNum, newCall);
 
         updateTarget();
         clientgui.getUnitDisplay().wPan.displayMek(currentEntity());
-        clientgui.getUnitDisplay().wPan.selectWeapon(wn);
+        clientgui.getUnitDisplay().wPan.selectWeapon(weaponNum);
     }
 
     /**
@@ -862,6 +987,17 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
                     }
                 }
             }
+        }
+
+        if (needNagForDishonor() && HonorNagHelper.wouldBeDishonored(game, attacks)) {
+            // confirm this action
+            String title = Messages.getString("HonorNag.title");
+            String body = Messages.getString("HonorNag.message");
+            if (checkNagForDishonor(title, body)) {
+                return true;
+            }
+            // Player accepted; remember it so the rest of this turn isn't re-warned before the bot's report arrives.
+            HonorNagHelper.recordDishonor(game, attacks);
         }
 
         return currentEntity() == null;
@@ -1766,6 +1902,14 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
             setFireModeEnabled(false);
         }
 
+        WeaponMounted wm = clientgui.getUnitDisplay().wPan.getSelectedWeapon();
+        if ((clientgui.getDisplayedUnit() !=null) && (wm != null) && clientgui.getDisplayedUnit().equals(attacker) &&
+            wm.getType().hasFlag(WeaponType.F_BOMBAST_LASER)) {
+            setFireChargeLevelEnabled(true);
+        } else {
+            setFireChargeLevelEnabled(false);
+        }
+        
         updateSearchlight();
         updateRHS();
         updateActivateSPA();
@@ -1782,7 +1926,7 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
             setFindClubEnabled(false);
             setFlipArmsEnabled(false);
             setStrafeEnabled(false);
-            clientgui.getUnitDisplay().wPan.setToHit("Hidden units are only allowed to spot!");
+            clientgui.getUnitDisplay().wPan.setToHit(Messages.getString("FiringDisplay.HiddenUnitMaySpot"));
         }
     }
 
@@ -1874,13 +2018,10 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
                 updateFlipArms(false);
                 torsoTwist(event.getCoords());
             }
-            event.getBoardView().cursor(event.getCoords());
         } else if (event.getType() == BoardViewEvent.BOARD_HEX_CLICKED) {
             twisting = false;
-            if (!event.isShiftHeld()) {
-                event.getBoardView().select(event.getCoords());
-            }
         }
+        applyHexMouseAction(event, event.isShiftHeld());
     }
 
     @Override
@@ -2050,6 +2191,8 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
             // Fire Mode - More Fire Mode button handling - Rasia
         } else if (ev.getActionCommand().equals(FiringCommand.FIRE_MODE.getCmd())) {
             changeMode(true);
+        } else if (ev.getActionCommand().equals(FiringCommand.FIRE_CHARGE.getCmd())) {
+            changeChargeLevel();
         } else if (ev.getActionCommand().equals(FiringCommand.FIRE_CALLED.getCmd())) {
             changeCalled();
         } else if (("changeSinks".equalsIgnoreCase(ev.getActionCommand()))
@@ -2312,6 +2455,22 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
         clientgui.getMenuBar().setEnabled(FiringCommand.FIRE_FIRE.getCmd(), enabled);
     }
 
+    /**
+     * Returns whether an attack may currently be declared with the selected weapon against the current target. This is
+     * the gate the Fire button itself uses; {@link #updateTarget()} recomputes it whenever the target, the selected
+     * weapon or the attacker's state changes, and the reason for a refusal is shown as the to-hit text in the unit
+     * display.
+     * <p>
+     * Every other way of firing - the hotkey and the board's right-click menu - must respect this gate. Bypassing it
+     * declares attacks the rules forbid, such as a conventional infantry platoon adding a Swarm or Leg Attack after it
+     * has already fired its primary weapons, which makes the server reject both attacks.
+     *
+     * @return {@code true} if firing the selected weapon is currently allowed
+     */
+    public boolean isFireAllowed() {
+        return buttons.get(FiringCommand.FIRE_FIRE).isEnabled();
+    }
+
     protected void setTwistEnabled(boolean enabled) {
         buttons.get(FiringCommand.FIRE_TWIST).setEnabled(enabled);
         clientgui.getMenuBar().setEnabled(FiringCommand.FIRE_TWIST.getCmd(), enabled);
@@ -2374,6 +2533,11 @@ public class FiringDisplay extends AttackPhaseDisplay implements ListSelectionLi
     protected void setFireModeEnabled(boolean enabled) {
         buttons.get(FiringCommand.FIRE_MODE).setEnabled(enabled);
         clientgui.getMenuBar().setEnabled(FiringCommand.FIRE_MODE.getCmd(), enabled);
+    }
+
+    protected void setFireChargeLevelEnabled(boolean enabled) {
+        buttons.get(FiringCommand.FIRE_CHARGE).setEnabled(enabled);
+        clientgui.getMenuBar().setEnabled(FiringCommand.FIRE_CHARGE.getCmd(), enabled);
     }
 
     /**

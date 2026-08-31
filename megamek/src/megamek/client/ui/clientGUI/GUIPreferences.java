@@ -52,6 +52,7 @@ import megamek.client.ui.util.PlayerColour;
 import megamek.common.Configuration;
 import megamek.common.annotations.Nullable;
 import megamek.common.enums.WeaponSortOrder;
+import megamek.common.preference.IPreferenceStore;
 import megamek.common.preference.PreferenceManager;
 import megamek.common.preference.PreferenceStoreProxy;
 import megamek.common.units.EntityMovementType;
@@ -155,6 +156,9 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String TRACE_OVERLAY_ORIGIN_Y = "TraceOverlayOriginY";
     public static final String TRACE_OVERLAY_IMAGE_FILE = "TraceOverlayImageFile";
 
+    public static final String TOAST_ENABLED = "ToastEnabled";
+    public static final String TOAST_DURATION_SECONDS = "ToastDurationSeconds";
+    public static final String TOAST_REPORT_EVENTS = "ToastReportEvents";
     public static final String TOAST_DRIP_SECONDS = "ToastDripSeconds";
 
     public static final String PLAYERS_REMAINING_TO_SHOW = "PlayersRemainingToShow";
@@ -184,6 +188,8 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public static final String CUSTOM_UNIT_HEIGHT = "CustomUnitDialogSizeHeight";
     public static final String CUSTOM_UNIT_WIDTH = "CustomUnitDialogSizeWidth";
+    public static final String SHOW_UNIMPLEMENTED_SPAS = "ShowUnimplementedSpas";
+    public static final String SHOW_UNIMPLEMENTED_QUIRKS = "ShowUnimplementedQuirks";
 
     public static final String FORCE_DISPLAY_POS_X = "ForceDisplayPosX";
     public static final String FORCE_DISPLAY_POS_Y = "ForceDisplayPosY";
@@ -298,6 +304,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String FOV_STRIPES = "FoVFogStripes";
     public static final String FOV_GRAYSCALE = "FoVFogGrayscale";
     public static final String FOV_SPOTTING_MODE = "FovSpottingMode";
+    public static final String SHOW_OBJECTIVE_OVERLAYS = "ShowObjectiveOverlays";
     public static final String GUI_SCALE = "GUIScale";
     public static final String LOBBY_MEK_TABLE_UNIT_WIDTH = "LobbyMekTableUnitWidth";
     public static final String LOBBY_MEK_TABLE_PILOT_WIDTH = "LobbyMekTablePilotWidth";
@@ -386,6 +393,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String NAG_FOR_LAUNCH_DOORS = "NagForLaunchDoors";
     public static final String NAG_FOR_MECHANICAL_FALL_DAMAGE = "NagForMechanicalFallDamage";
     public static final String NAG_FOR_DOOMED = "NagForDoomed";
+    public static final String NAG_FOR_DISHONOR = "NagForDishonor";
     public static final String NAG_FOR_WIGE_LANDING = "NagForWiGELanding";
     public static final String NAG_FOR_ODD_SIZED_BOARD = "NagForOddSizedBoard";
     public static final String RULER_COLOR_1 = "RulerColor1";
@@ -423,6 +431,14 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String RND_ARMY_POS_X = "RndArmyPosX";
     public static final String RND_ARMY_POS_Y = "RndArmyPosY";
     public static final String RND_ARMY_SPLIT_POS = "RndArmySplitPos";
+    // The army generator's last-used settings, restored when the dialog reopens. The year is
+    // deliberately absent: it follows the game options and is re-read every time the dialog opens.
+    public static final String RND_ARMY_LAST_FACTION = "RndArmyLastFaction";
+    public static final String RND_ARMY_LAST_SUB_FACTION = "RndArmyLastSubFaction";
+    public static final String RND_ARMY_LAST_UNIT_TYPE = "RndArmyLastUnitType";
+    public static final String RND_ARMY_LAST_RATING = "RndArmyLastRating";
+    public static final String RND_ARMY_LAST_UNIT_COUNT = "RndArmyLastUnitCount";
+    public static final String RND_ARMY_LAST_TAB = "RndArmyLastTab";
     public static final String RND_MAP_POS_X = "RndMapPosX";
     public static final String RND_MAP_POS_Y = "RndMapPosY";
     public static final String RND_MAP_SIZE_HEIGHT = "RndMapSizeHeight";
@@ -528,6 +544,9 @@ public class GUIPreferences extends PreferenceStoreProxy {
     private static final String _TAB_ORDER = "_tabOrder";
     private static final String _WINDOW = "_window";
 
+    // Persisted typo used by older releases; this is not a valid localization key.
+    static final String LEGACY_PLAYER_COLOUR_BROWN = "layerColour.BROWN.text";
+
     protected static GUIPreferences instance = new GUIPreferences();
 
     public static final int HIDE = 0;
@@ -536,6 +555,14 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public static GUIPreferences getInstance() {
         return instance;
+    }
+
+    static void migrateLegacyBrownPlayerColour(IPreferenceStore preferenceStore) {
+        if (preferenceStore.hasProperty(LEGACY_PLAYER_COLOUR_BROWN)
+              && !preferenceStore.hasProperty(PlayerColour.PLAYER_COLOUR_BROWN)) {
+            preferenceStore.setValue(PlayerColour.PLAYER_COLOUR_BROWN,
+                preferenceStore.getString(LEGACY_PLAYER_COLOUR_BROWN));
+        }
     }
 
     protected GUIPreferences() {
@@ -574,6 +601,9 @@ public class GUIPreferences extends PreferenceStoreProxy {
         setDefault(TRACE_OVERLAY_ORIGIN_Y, 0);
         setDefault(TRACE_OVERLAY_IMAGE_FILE, "");
 
+        setDefault(TOAST_ENABLED, true);
+        setDefault(TOAST_DURATION_SECONDS, 3);
+        setDefault(TOAST_REPORT_EVENTS, true);
         setDefault(TOAST_DRIP_SECONDS, 2);
 
         setDefault(WARNING_COLOR, DEFAULT_RED);
@@ -605,6 +635,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         setDefault(PlayerColour.PLAYER_COLOUR_CHARTREUSE, new Color(0x7FFF00));
         setDefault(PlayerColour.PLAYER_COLOUR_DEEP_PURPLE, new Color(0x9400D3));
         setDefault(PlayerColour.PLAYER_COLOUR_YELLOW, new Color(0xF2F261));
+        migrateLegacyBrownPlayerColour(store);
 
         setDefault(BOARD_MOVE_DEFAULT_CLIMB_MODE, true);
         setDefault(BOARD_MOVE_DEFAULT_COLOR, Color.CYAN);
@@ -672,6 +703,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(FOV_STRIPES, 35);
         store.setDefault(FOV_GRAYSCALE, false);
         store.setDefault(FOV_SPOTTING_MODE, false);
+        store.setDefault(SHOW_OBJECTIVE_OVERLAYS, true);
 
         store.setDefault(HIGH_QUALITY_GRAPHICS, true);
         store.setDefault(AO_HEX_SHADOWS, false);
@@ -684,6 +716,8 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(AUTO_DECLARE_SEARCHLIGHT, true);
         store.setDefault(CUSTOM_UNIT_HEIGHT, 400);
         store.setDefault(CUSTOM_UNIT_WIDTH, 600);
+        store.setDefault(SHOW_UNIMPLEMENTED_SPAS, false);
+        store.setDefault(SHOW_UNIMPLEMENTED_QUIRKS, false);
 
         store.setDefault(FORCE_DISPLAY_AUTO_DISPLAY_REPORT_PHASE, 2);
         store.setDefault(FORCE_DISPLAY_AUTO_DISPLAY_NON_REPORT_PHASE, 2);
@@ -693,7 +727,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         // is force-hidden on every phase change; 2 (= MANUAL) leaves it as the player set it
         store.setDefault(BOT_COMMANDS_AUTO_DISPLAY_REPORT_PHASE, 2);
         store.setDefault(BOT_COMMANDS_AUTO_DISPLAY_NON_REPORT_PHASE, 2);
-        store.setDefault(BOT_COMMANDS_ENABLED, false);
+        store.setDefault(BOT_COMMANDS_ENABLED, true);
         store.setDefault(FORCE_DISPLAY_SIZE_HEIGHT, 500);
         store.setDefault(FORCE_DISPLAY_SIZE_WIDTH, 300);
         store.setDefault(FORCE_DISPLAY_BTN_ID, true);
@@ -724,7 +758,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(UNIT_DISPLAY_AUTO_DISPLAY_NON_REPORT_PHASE, 1);
         store.setDefault(UNIT_DISPLAY_ENABLED, true);
         store.setDefault(UNIT_DISPLAY_LOCATION, 0);
-        store.setDefault(BOT_COMMANDS_LOCATION, 0);
+        store.setDefault(BOT_COMMANDS_LOCATION, ClientGUI.BOT_COMMANDS_LOCATION_DOCKED);
         // -1 is the "no saved position yet" sentinel so the floating dialog centers on first use; a real saved
         // position (including a legitimate top-left 0,0) is restored instead.
         store.setDefault(BOT_COMMANDS_POS_X, -1);
@@ -815,6 +849,12 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(RND_ARMY_POS_X, 200);
         store.setDefault(RND_ARMY_POS_Y, 200);
         store.setDefault(RND_ARMY_SPLIT_POS, 300);
+        store.setDefault(RND_ARMY_LAST_FACTION, "");
+        store.setDefault(RND_ARMY_LAST_SUB_FACTION, "");
+        store.setDefault(RND_ARMY_LAST_UNIT_TYPE, "");
+        store.setDefault(RND_ARMY_LAST_RATING, "");
+        store.setDefault(RND_ARMY_LAST_UNIT_COUNT, "");
+        store.setDefault(RND_ARMY_LAST_TAB, "");
 
         store.setDefault(MINI_MAP_COLOURS, "defaultminimap.txt");
         store.setDefault(MINI_MAP_ENABLED, true);
@@ -887,6 +927,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(NAG_FOR_LAUNCH_DOORS, true);
         store.setDefault(NAG_FOR_MECHANICAL_FALL_DAMAGE, true);
         store.setDefault(NAG_FOR_DOOMED, true);
+        store.setDefault(NAG_FOR_DISHONOR, true);
         store.setDefault(NAG_FOR_WIGE_LANDING, true);
         store.setDefault(NAG_FOR_ODD_SIZED_BOARD, true);
 
@@ -1028,6 +1069,16 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public int getCustomUnitWidth() {
         return store.getInt(CUSTOM_UNIT_WIDTH);
+    }
+
+    /** @return whether the pilot options list also shows the CamOps SPAs MegaMek does not implement */
+    public boolean getShowUnimplementedSpas() {
+        return store.getBoolean(SHOW_UNIMPLEMENTED_SPAS);
+    }
+
+    /** @return whether the quirks list also shows the quirks MegaMek will not act on */
+    public boolean getShowUnimplementedQuirks() {
+        return store.getBoolean(SHOW_UNIMPLEMENTED_QUIRKS);
     }
 
     public int getForceDisplayPosX() {
@@ -1625,6 +1676,10 @@ public class GUIPreferences extends PreferenceStoreProxy {
         return store.getBoolean(NAG_FOR_OVERHEAT);
     }
 
+    public boolean getNagForDishonor() {
+        return store.getBoolean(NAG_FOR_DISHONOR);
+    }
+
     public boolean getNagForLaunchDoors() {
         return store.getBoolean(NAG_FOR_LAUNCH_DOORS);
     }
@@ -1929,6 +1984,14 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public void setCustomUnitWidth(int state) {
         store.setValue(CUSTOM_UNIT_WIDTH, state);
+    }
+
+    public void setShowUnimplementedSpas(boolean state) {
+        store.setValue(SHOW_UNIMPLEMENTED_SPAS, state);
+    }
+
+    public void setShowUnimplementedQuirks(boolean state) {
+        store.setValue(SHOW_UNIMPLEMENTED_QUIRKS, state);
     }
 
     public void setForceDisplayPosX(int i) {
@@ -2241,6 +2304,15 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public void setFovSpottingMode(boolean state) {
         store.setValue(FOV_SPOTTING_MODE, state);
+    }
+
+    /** @return whether the objective overlays - control zone outlines and scheme words - are shown */
+    public boolean getShowObjectiveOverlays() {
+        return store.getBoolean(SHOW_OBJECTIVE_OVERLAYS);
+    }
+
+    public void setShowObjectiveOverlays(boolean state) {
+        store.setValue(SHOW_OBJECTIVE_OVERLAYS, state);
     }
 
     public void setMapZoomIndex(int zoomIndex) {
@@ -2561,6 +2633,10 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setValue(NAG_FOR_OVERHEAT, b);
     }
 
+    public void setNagForDishonor(boolean b) {
+        store.setValue(NAG_FOR_DISHONOR, b);
+    }
+
     public void setNagForLaunchDoors(boolean b) {
         store.setValue(NAG_FOR_LAUNCH_DOORS, b);
     }
@@ -2769,6 +2845,31 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public String getRATSelectedRAT() {
         return store.getString(RAT_SELECTED_RAT);
+    }
+
+    public void setRATSelectedRAT(String selectedRat) {
+        store.setValue(RAT_SELECTED_RAT, selectedRat);
+    }
+
+    /**
+     * The army generator's last-used settings, so the dialog reopens on the choices the player made
+     * rather than resetting to nothing. Stored as strings because the values are faction keys, rating
+     * codes and echelon codes rather than numbers.
+     *
+     * @param key   the setting name, from the {@code RND_ARMY_LAST_*} constants
+     * @param value the value to remember
+     */
+    public void setRandomArmySetting(String key, String value) {
+        store.setValue(key, value);
+    }
+
+    /**
+     * @param key the setting name, from the {@code RND_ARMY_LAST_*} constants
+     *
+     * @return the remembered value, blank when the player has not chosen one yet
+     */
+    public String getRandomArmySetting(String key) {
+        return store.getString(key);
     }
 
     public void setBoardEdRndStart(boolean b) {
@@ -3439,6 +3540,43 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public void setTraceOverlayScale(int i) {
         store.setValue(TRACE_OVERLAY_SCALE, i);
+    }
+
+    /**
+     * @return {@code true} if board toast notifications are shown at all. When {@code false}, every toast is
+     *       suppressed, including those whose content never reaches the report or chat log (Game Master actions,
+     *       artillery fire missions, effects wearing off, and the reasons an action was refused).
+     */
+    public boolean getToastEnabled() {
+        return getBoolean(TOAST_ENABLED);
+    }
+
+    public void setToastEnabled(boolean state) {
+        store.setValue(TOAST_ENABLED, state);
+    }
+
+    /**
+     * @return the base display time in seconds for a board toast. Each {@code ToastLevel} adds its own offset on top
+     *       of this, so more urgent levels always linger longer than the base.
+     */
+    public int getToastDurationSeconds() {
+        return getInt(TOAST_DURATION_SECONDS);
+    }
+
+    public void setToastDurationSeconds(int seconds) {
+        store.setValue(TOAST_DURATION_SECONDS, seconds);
+    }
+
+    /**
+     * @return {@code true} if round-report events are echoed as toasts. When {@code false}, only toasts that carry
+     *       information the report log does not already hold are shown.
+     */
+    public boolean getToastReportEvents() {
+        return getBoolean(TOAST_REPORT_EVENTS);
+    }
+
+    public void setToastReportEvents(boolean state) {
+        store.setValue(TOAST_REPORT_EVENTS, state);
     }
 
     public int getToastDripSeconds() {

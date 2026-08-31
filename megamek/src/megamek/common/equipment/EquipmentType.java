@@ -37,17 +37,21 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 import megamek.common.RangeType;
+import megamek.common.RulesRef;
 import megamek.common.SimpleTechLevel;
+import megamek.common.SourceBookCode;
 import megamek.common.TechAdvancement;
 import megamek.common.TechAdvancement.AdvancementPhase;
 import megamek.common.TechConstants;
 import megamek.common.annotations.Nullable;
 import megamek.common.enums.AvailabilityValue;
+import megamek.common.enums.ChargeLevel;
 import megamek.common.enums.Era;
 import megamek.common.enums.Faction;
 import megamek.common.enums.TechBase;
 import megamek.common.enums.TechRating;
 import megamek.common.equipment.enums.BombType;
+import megamek.common.game.Game;
 import megamek.common.interfaces.ITechnology;
 import megamek.common.units.Entity;
 import megamek.common.util.RoundWeight;
@@ -55,6 +59,7 @@ import megamek.common.util.YamlEncDec;
 import megamek.common.weapons.autoCannons.HVACWeapon;
 import megamek.common.weapons.defensivePods.BPodWeapon;
 import megamek.common.weapons.defensivePods.MPodWeapon;
+import megamek.common.weapons.lasers.ImprovedHeavyLaserWeapon;
 import megamek.common.weapons.ppc.PPCWeapon;
 import megamek.logging.MMLogger;
 
@@ -205,10 +210,8 @@ public class EquipmentType implements ITechnology {
     protected static Hashtable<String, EquipmentType> lookupHash;
     private static Map<String, Set<EquipmentType>> lookupCollisions = new TreeMap<>();
 
-    /**
-     * Keeps track of page numbers for rules references.
-     */
-    protected String rulesRefs = "";
+    /** Structured sourcebook and page references for this equipment type. */
+    protected List<RulesRef> rulesRefs = rulesRefs();
 
     /** Creates new EquipmentType */
     public EquipmentType() {
@@ -259,8 +262,45 @@ public class EquipmentType implements ITechnology {
         return internalName;
     }
 
-    public String getRulesRefs() {
+    public List<RulesRef> getRulesRefs() {
         return rulesRefs;
+    }
+
+    /** Creates one rule reference for use in a multi-source {@link #rulesRefs(RulesRef...)} call. */
+    protected static RulesRef rulesRef(SourceBookCode book, Integer page) {
+        return new RulesRef(Objects.requireNonNull(book, "book"), page);
+    }
+
+    /** Creates one page-less rule reference for use in a multi-source {@link #rulesRefs(RulesRef...)} call. */
+    protected static RulesRef rulesRef(SourceBookCode book) {
+        return rulesRef(book, null);
+    }
+
+    /**
+     * Creates an immutable rule-reference list for one sourcebook. Passing no pages creates one reference with a null
+     * page; passing multiple pages creates one reference per page.
+     */
+    protected static List<RulesRef> rulesRefs(SourceBookCode book, Integer... pages) {
+        Objects.requireNonNull(book, "book");
+        Objects.requireNonNull(pages, "pages");
+        if (pages.length == 0) {
+            return List.of(rulesRef(book));
+        }
+        return Arrays.stream(pages).map(page -> rulesRef(book, page)).toList();
+    }
+
+    /** Creates an immutable rule-reference list, including an empty list when no references are supplied. */
+    protected static List<RulesRef> rulesRefs(RulesRef... references) {
+        return List.of(references);
+    }
+
+    /** Adds references to an existing list, preserving order and removing exact duplicates. */
+    protected static List<RulesRef> rulesRefs(List<RulesRef> existing, RulesRef... additions) {
+        Objects.requireNonNull(existing, "existing");
+        Objects.requireNonNull(additions, "additions");
+        Set<RulesRef> result = new LinkedHashSet<>(existing);
+        result.addAll(Arrays.asList(additions));
+        return List.copyOf(result);
     }
 
     public Map<Integer, Integer> getTechLevels() {
@@ -412,9 +452,12 @@ public class EquipmentType implements ITechnology {
         }
 
         // Special case: discharged M- and B-pods shouldn't explode.
-        if (((this instanceof MPodWeapon) || (this instanceof BPodWeapon)) &&
-              ((mounted.getLinked() == null) || (mounted.getLinked().getUsableShotsLeft() == 0))) {
-            return false;
+        if ((this instanceof MPodWeapon) || (this instanceof BPodWeapon)) {
+            boolean explosivePods =
+                  Game.rulesManager.getRulesExplosions().arePodsExplosive(mounted);
+            if (!explosivePods) {
+                return false;
+            }
         }
 
         // special case: RISC laser pulse module are only explosive when the
@@ -466,6 +509,11 @@ public class EquipmentType implements ITechnology {
             return false;
         }
 
+        // special case. A deactivated Improved Heavy Laser is not explosive (activation/deactivation rules)
+        if ((mounted.getType() instanceof ImprovedHeavyLaserWeapon) && mounted.isModeTurnedOff()) {
+            return false;
+        }
+
         // special case. PPC with Capacitor only explodes when charged
         if (ignoreCharge) {
             // for BV purposes, we need to ignore the charged-ness and check only
@@ -478,13 +526,13 @@ public class EquipmentType implements ITechnology {
                   (mounted.getLinked() != null)) {
                 return true;
             }
-
         }
         if ((mounted.getType() instanceof MiscType) &&
               mounted.getType().hasFlag(MiscType.F_PPC_CAPACITOR) &&
               !mounted.curMode().equals("Charge")) {
             return false;
         }
+        
         if ((mounted.getType() instanceof PPCWeapon) && (mounted.hasChargedCapacitor() == 0)) {
             return false;
         }
@@ -772,8 +820,8 @@ public class EquipmentType implements ITechnology {
     }
 
     /**
-     * Clears lookup identity inherited from a superclass constructor. 
-     * This must only be used before the equipment type is registered.
+     * Clears lookup identity inherited from a superclass constructor. This must only be used before the equipment type
+     * is registered.
      */
     protected void clearLookupNames() {
         if (registered) {
@@ -820,6 +868,7 @@ public class EquipmentType implements ITechnology {
      *
      * @param key      The internal name, lookup name, or display name
      * @param techBase The preferred tech base for an ambiguous display name
+     *
      * @return The matching equipment type, or null if there is none
      */
     public static @Nullable EquipmentType get(String key, @Nullable TechBase techBase) {
@@ -841,7 +890,7 @@ public class EquipmentType implements ITechnology {
         if (equipmentType == null) {
             // Display names are not lookup identities. This fallback is only needed when the caller supplied one.
             for (EquipmentType type : allTypes) {
-                if (type.getName().toLowerCase().equals(normalizedKey)) {
+                if (type.getName().equalsIgnoreCase(normalizedKey)) {
                     equipmentType = type;
                     break;
                 }
@@ -864,9 +913,10 @@ public class EquipmentType implements ITechnology {
 
     /**
      * Explicit structure lookup by name
-     * 
-     * @param key   String name
-     * @return      The matching Structure-specific Equipment Type.
+     *
+     * @param key String name
+     *
+     * @return The matching Structure-specific Equipment Type.
      */
     public static @Nullable StructureType getStructureFromName(String key) {
         if (key == null) {
@@ -883,7 +933,7 @@ public class EquipmentType implements ITechnology {
         // Fallback fullscan for display name
         for (EquipmentType type : allTypes) {
             if (type instanceof StructureType structureType) {
-                if (structureType.getName().toLowerCase().equals(normalizedKey)) {
+                if (structureType.getName().equalsIgnoreCase(normalizedKey)) {
                     return structureType;
                 }
             }
@@ -895,6 +945,7 @@ public class EquipmentType implements ITechnology {
      * Explicit armor lookup by name
      *
      * @param key String name
+     *
      * @return The matching Armor-specific Equipment Type, or null when the name is unknown
      */
     public static @Nullable ArmorType getArmorFromName(String key) {
@@ -912,7 +963,7 @@ public class EquipmentType implements ITechnology {
         // Fallback fullscan for display name
         for (EquipmentType type : allTypes) {
             if (type instanceof ArmorType armorType) {
-                if (armorType.getName().toLowerCase().equals(normalizedKey)) {
+                if (armorType.getName().equalsIgnoreCase(normalizedKey)) {
                     return armorType;
                 }
             }
@@ -1344,7 +1395,7 @@ public class EquipmentType implements ITechnology {
 
         YamlEncDec.addPropIfNotEmpty(data, "shortName", shortName);
         YamlEncDec.addPropIfNotEmpty(data, "sortingName", sortingName);
-        YamlEncDec.addPropIfNotEmpty(data, "rulesRefs", rulesRefs);
+        YamlEncDec.addPropIfNotEmpty(data, "rulesRefs", rulesRefs.stream().map(RulesRef::toYamlData).toList());
 
         addAliases(data);
     }
@@ -1398,9 +1449,9 @@ public class EquipmentType implements ITechnology {
             stats.put("explosive", true);
         }
         if (hasHitModifiersByRange()) {
-            int[] toHitModifiersByRange = {getToHitModifierAtRange(null, RangeType.RANGE_SHORT),
-                getToHitModifierAtRange(null, RangeType.RANGE_MEDIUM),
-                getToHitModifierAtRange(null, RangeType.RANGE_LONG)
+            int[] toHitModifiersByRange = { getToHitModifierAtRange(null, RangeType.RANGE_SHORT),
+                                            getToHitModifierAtRange(null, RangeType.RANGE_MEDIUM),
+                                            getToHitModifierAtRange(null, RangeType.RANGE_LONG)
             };
             stats.put("toHitModifier", toHitModifiersByRange);
         } else if (toHitModifier != 0) {
@@ -1706,7 +1757,7 @@ public class EquipmentType implements ITechnology {
 
     /**
      * @return True if this equipment counts for the size and weight of a Targeting Computer, and benefits from it in
-     * the case of weapons. TM p.238, TO:AUE p.157
+     *       the case of weapons. TM p.238, TO:AUE p.157
      */
     public boolean relevantToTargetingComputer() {
         return false;

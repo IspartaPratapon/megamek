@@ -71,6 +71,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -107,9 +108,11 @@ import megamek.client.ui.Messages;
 import megamek.client.ui.buttons.DialogButton;
 import megamek.client.ui.buttons.MMToggleButton;
 import megamek.client.ui.clientGUI.ClientGUI;
+import megamek.client.ui.clientGUI.UnitRecipients;
 import megamek.client.ui.clientGUI.CloseAction;
 import megamek.client.ui.clientGUI.GUIPreferences;
 import megamek.client.ui.clientGUI.IMapSettingsObserver;
+import megamek.MegaMek;
 import megamek.client.ui.clientGUI.boardview.BoardView;
 import megamek.client.ui.clientGUI.boardview.RulerDialog;
 import megamek.client.ui.clientGUI.boardview.toolTip.TWBoardViewTooltip;
@@ -131,6 +134,7 @@ import megamek.client.ui.panels.phaseDisplay.AbstractPhaseDisplay;
 import megamek.client.ui.panels.phaseDisplay.lobby.PlayerTable.PlayerTableModel;
 import megamek.client.ui.panels.phaseDisplay.lobby.sorters.*;
 import megamek.client.ui.util.ScalingPopup;
+import megamek.client.ui.preferences.JWindowPreference;
 import megamek.client.ui.util.UIUtil;
 import megamek.client.ui.util.UIUtil.FixedXPanel;
 import megamek.client.ui.util.UIUtil.FixedYPanel;
@@ -148,6 +152,7 @@ import megamek.common.equipment.BombLoadout;
 import megamek.common.event.GameCFREvent;
 import megamek.common.event.GamePhaseChangeEvent;
 import megamek.common.event.GameSettingsChangeEvent;
+import megamek.common.event.board.GameBoardNewEvent;
 import megamek.common.event.entity.GameEntityChangeEvent;
 import megamek.common.event.entity.GameEntityNewEvent;
 import megamek.common.event.player.GamePlayerChangeEvent;
@@ -218,6 +223,8 @@ public class ChatLounge extends AbstractPhaseDisplay
     private final FixedYPanel panUnitInfo = new FixedYPanel();
     private final JButton butAdd = new JButton(Messages.getString("ChatLounge.butLoad"));
     private final JButton butArmy = new JButton(Messages.getString("ChatLounge.butArmy"));
+    private final JButton butC3Manager = new JButton(Messages.getString("ChatLounge.butC3Manager"));
+    private JPanel panUnitInfoAdd;
     private final JButton butSkills = new JButton(Messages.getString("ChatLounge.butSkills"));
     private final JButton butNames = new JButton(Messages.getString("ChatLounge.butNames"));
     private final JButton butLoadList = new JButton(Messages.getString("ChatLounge.butLoadList"));
@@ -302,6 +309,7 @@ public class ChatLounge extends AbstractPhaseDisplay
 
     private JComboBox<Comparable<?>> comMapSizes;
     private final JButton butBoardPreview = new JButton(Messages.getString("BoardSelectionDialog.ViewGameBoard"));
+    private final JButton butGenerateBattlefield = new JButton(Messages.getString("ChatLounge.GenerateBattlefield"));
     private final JPanel panMapButtons = new JPanel();
     private final JLabel lblBoardsAvailable = new JLabel();
     private JList<String> lisBoardsAvailable;
@@ -325,6 +333,30 @@ public class ChatLounge extends AbstractPhaseDisplay
     private transient MekTableSorter activeSorter;
     private final transient ArrayList<MekTableSorter> unitSorters = new ArrayList<>();
     private final transient ArrayList<MekTableSorter> bvSorters = new ArrayList<>();
+
+    /** Shows the C3 manager button only while C3-equipped units are in the lobby. */
+    private void updateC3ManagerButton(java.util.List<Entity> allEntities) {
+        boolean anyC3Units = false;
+        for (Entity entity : allEntities) {
+            if (entity.hasAnyC3System()) {
+                anyC3Units = true;
+                break;
+            }
+        }
+        boolean currentlyShown = butC3Manager.getParent() != null;
+        if (anyC3Units == currentlyShown) {
+            return;
+        }
+        if (anyC3Units) {
+            panUnitInfoAdd.setLayout(new GridLayout(3, 1, 2, 2));
+            panUnitInfoAdd.add(butC3Manager);
+        } else {
+            panUnitInfoAdd.setLayout(new GridLayout(2, 1, 2, 2));
+            panUnitInfoAdd.remove(butC3Manager);
+        }
+        panUnitInfoAdd.revalidate();
+        panUnitInfoAdd.repaint();
+    }
 
     private final JButton butAddY = new JButton(Messages.getString("ChatLounge.butAdd"));
     private final JButton butAddX = new JButton(Messages.getString("ChatLounge.butAdd"));
@@ -448,6 +480,7 @@ public class ChatLounge extends AbstractPhaseDisplay
         butAddBot.addActionListener(lobbyListener);
         butArmy.addActionListener(lobbyListener);
         butBoardPreview.addActionListener(lobbyListener);
+        butGenerateBattlefield.addActionListener(lobbyListener);
         butBotSettings.addActionListener(lobbyListener);
         butCompact.addActionListener(lobbyListener);
         butConditions.addActionListener(lobbyListener);
@@ -529,9 +562,7 @@ public class ChatLounge extends AbstractPhaseDisplay
         CamoChooserDialog ccd = new CamoChooserDialog(clientgui.getFrame(), player.getCamouflage());
         try {
             java.util.List<Entity> playerEntities = game().getPlayerEntities(player, false);
-            if (!playerEntities.isEmpty()) {
-                ccd.setDisplayedEntity(CollectionUtil.anyOneElement(playerEntities));
-            }
+            ccd.setDisplayedEntities(playerEntities);
             // If the dialog was canceled or nothing selected, do nothing
             if (!ccd.showDialog().isConfirmed()) {
                 return;
@@ -671,9 +702,13 @@ public class ChatLounge extends AbstractPhaseDisplay
         butAdd.setActionCommand(CL_ACTION_COMMAND_LOAD_MEK);
         butArmy.setEnabled(mscLoaded);
 
+        butC3Manager.setToolTipText(Messages.getString("ChatLounge.butC3Manager.tooltip"));
+        butC3Manager.addActionListener(event -> new C3NetworkManagerDialog(this).setVisible(true));
+
         panUnitInfo.setBorder(BorderFactory.createTitledBorder(Messages.getString("ChatLounge.name.unitSetup")));
         panUnitInfo.setLayout(new BoxLayout(panUnitInfo, BoxLayout.PAGE_AXIS));
-        JPanel panUnitInfoAdd = new JPanel(new GridLayout(2, 1, 2, 2));
+        // The C3 manager button joins this panel only while C3 units are in the lobby (updateC3ManagerButton)
+        panUnitInfoAdd = new JPanel(new GridLayout(2, 1, 2, 2));
         panUnitInfoAdd.setBorder(new EmptyBorder(0, 0, 2, 1));
         panUnitInfoAdd.add(butAdd);
         panUnitInfoAdd.add(butArmy);
@@ -913,11 +948,13 @@ public class ChatLounge extends AbstractPhaseDisplay
 
         FixedYPanel bottomPanel = new FixedYPanel();
         bottomPanel.setBorder(new EmptyBorder(10, 0, 0, 0));
+        bottomPanel.add(butGenerateBattlefield);
         bottomPanel.add(butBoardPreview);
         bottomPanel.add(butSaveMapSetup);
         bottomPanel.add(butLoadMapSetup);
 
         butBoardPreview.setToolTipText(Messages.getString("BoardSelectionDialog.ViewGameBoardTooltip"));
+        butGenerateBattlefield.setToolTipText(Messages.getString("ChatLounge.GenerateBattlefieldTooltip"));
 
         // The left side panel including the game map preview
         JPanel panMapPreview = new JPanel();
@@ -992,6 +1029,15 @@ public class ChatLounge extends AbstractPhaseDisplay
             previewPanel.add(previewBV.getComponent(true));
             boardPreviewW.add(previewPanel);
             boardPreviewW.setSize(clientgui.getFrame().getWidth() / 2, clientgui.getFrame().getHeight() / 2);
+            // remember the preview window's size and position between sessions, like the standard dialogs do
+            // (the preferences are written when MegaMek exits normally)
+            boardPreviewW.setName("BoardPreviewDialog");
+            try {
+                MegaMek.getMMPreferences().forClass(ChatLounge.class)
+                      .manage(new JWindowPreference(boardPreviewW));
+            } catch (Exception exception) {
+                LOGGER.warn(exception, "Could not set up size/position memory for the board preview window");
+            }
 
             String closeAction = "closeAction";
             final KeyStroke escape = KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0);
@@ -1174,6 +1220,7 @@ public class ChatLounge extends AbstractPhaseDisplay
         butLoadMapSetup.setEnabled(!inSpace);
         butMapShrinkW.setEnabled(mapSettings.getMapWidth() > 1);
         butMapShrinkH.setEnabled(mapSettings.getMapHeight() > 1);
+        refreshGenerateBattlefieldButton();
         butAdvancedSearchMap.setEnabled(!inSpace &&
               (mapSettings.getMapWidth() == 1) &&
               (mapSettings.getMapHeight() == 1));
@@ -1408,8 +1455,48 @@ public class ChatLounge extends AbstractPhaseDisplay
         g.dispose();
     }
 
+    /**
+     * Enables the Generate Battlefield button only while it can actually be used, mirroring the server's checks:
+     * building the board with a Surprise board selected would reveal the surprise, and an incomplete board
+     * selection (unset slots right after a map size change) cannot be built. In both cases the server refuses
+     * the request, so the button is disabled with an explanatory tooltip instead of allowing a silent no-op.
+     */
+    private void refreshGenerateBattlefieldButton() {
+        // Board slots may be null right after a map size change, before the server fills them in
+        boolean hasSurpriseBoard = mapSettings.getBoardsSelectedVector().stream()
+              .anyMatch(boardName -> (boardName != null) && boardName.startsWith(MapSettings.BOARD_SURPRISE));
+        boolean hasUnsetBoard = mapSettings.getBoardsSelectedVector().stream().anyMatch(Objects::isNull);
+        butGenerateBattlefield.setEnabled(!hasSurpriseBoard && !hasUnsetBoard);
+
+        String tooltipKey;
+        if (hasSurpriseBoard) {
+            tooltipKey = "ChatLounge.GenerateBattlefieldTooltipSurprise";
+        } else if (hasUnsetBoard) {
+            tooltipKey = "ChatLounge.GenerateBattlefieldTooltipIncomplete";
+        } else {
+            tooltipKey = "ChatLounge.GenerateBattlefieldTooltip";
+        }
+        butGenerateBattlefield.setToolTipText(Messages.getString(tooltipKey));
+    }
+
+    /**
+     * @return the battlefield built by the server in the lobby, or {@code null} if none was built (or it was
+     *       discarded after a settings change), in which case the preview falls back to a local roll
+     */
+    private @Nullable Board serverGeneratedBoard() {
+        Board board = client().getGame().getBoard();
+        boolean hasServerBoard = (board != null) && (board.getWidth() > 0) && (board.getHeight() > 0);
+        return hasServerBoard ? board : null;
+    }
+
     public void previewGameBoard() {
-        Board newBoard = ServerBoardHelper.getPossibleGameBoard(mapSettings, false);
+        Board serverBoard = serverGeneratedBoard();
+        if (serverBoard == null) {
+            LOGGER.debug("[LobbyBoard] no server-built battlefield - preview uses a local roll of the map settings");
+        }
+        Board newBoard = (serverBoard != null)
+              ? serverBoard
+              : ServerBoardHelper.getPossibleGameBoard(mapSettings, false);
         boardPreviewGame.setBoard(newBoard);
         previewBV.setLocalPlayer(client().getLocalPlayer());
         final var gOpts = game().getOptions();
@@ -1453,7 +1540,12 @@ public class ChatLounge extends AbstractPhaseDisplay
         java.util.List<Integer> enIds = getSelectedEntities().stream().map(Entity::getId).toList();
         mekModel.clearData();
         ArrayList<Entity> allEntities = new ArrayList<>(clientgui.getClient().getEntitiesVector());
-        allEntities.sort(activeSorter);
+        // Whatever the player is sorting by, a train stays together (the choice is applied to the tractor and its
+        // trailers follow it) and a C3 network stays together in hierarchy order - the branch glyphs drawn in
+        // front of members rely on a member sitting directly under its master.
+        allEntities.sort(MekTableSorter.keepingC3NetworksTogether(allEntities,
+              MekTableSorter.keepingCarriedUnitsTogether(activeSorter)));
+        updateC3ManagerButton(allEntities);
 
         boolean localUnits = false;
         var opts = clientgui.getClient().getGame().getOptions();
@@ -1533,11 +1625,32 @@ public class ChatLounge extends AbstractPhaseDisplay
                 tablePlayers.addRowSelectionInterval(row, row);
             }
         }
-        // If no one is selected now (and the table isn't empty), select the first
-        // player
         if ((tablePlayers.getSelectedRowCount() == 0) && (tablePlayers.getRowCount() > 0)) {
-            tablePlayers.addRowSelectionInterval(0, 0);
+            selectLocalPlayerRow();
         }
+    }
+
+    /**
+     * Highlights the local player in the player table when nobody is highlighted.
+     *
+     * <p>The table lists players in the order they joined, so its first row is the host. Somebody who has just
+     * connected wants their own name highlighted, not the host's: Team, Camo, Set Up Player and the unit choosers
+     * all act on the highlighted player, and none of them should open pointed at somebody else.</p>
+     */
+    private void selectLocalPlayerRow() {
+        // the server names this client's player before it sends the phase that builds the lobby, so the local
+        // player is always known here - the selection listener below relies on the same thing
+        Player local = localPlayer();
+        for (int row = 0; row < playerModel.getRowCount(); row++) {
+            if (playerModel.getPlayerAt(row).getId() == local.getId()) {
+                tablePlayers.addRowSelectionInterval(row, row);
+                LOGGER.info("[GMAddUnit] lobby highlighted {} (row {}) as the default player", local.getName(), row);
+                return;
+            }
+        }
+        tablePlayers.addRowSelectionInterval(0, 0);
+        LOGGER.warn("[GMAddUnit] {} is not in the player table yet, so the lobby highlighted row 0 ({}) instead",
+              local.getName(), playerModel.getPlayerAt(0).getName());
     }
 
     /**
@@ -1652,7 +1765,9 @@ public class ChatLounge extends AbstractPhaseDisplay
         if (trailer.getTowedBy() == Entity.NONE) {
             return;
         }
-        Entity tractor = game().getEntity(trailer.getTowedBy());
+        // Detaching mid-train affects the whole train, so work from the tractor heading it rather than from the
+        // trailer immediately in front, which would leave the rest of the train out of the update.
+        Entity tractor = game().getEntity(trailer.getTractor());
         disconnectTrain(tractor, trailer, updateCandidates);
     }
 
@@ -1680,7 +1795,15 @@ public class ChatLounge extends AbstractPhaseDisplay
 
     private void disconnectTrain(Entity tractor, Entity trailer, Collection<Entity> updateCandidates) {
         if (tractor != null && trailer != null) {
-            List<Integer> otherTowedUnitIds = tractor.getAllTowedUnits();
+            // An off board train stays hooked up. There is no board position to drop a trailer at, and the train is
+            // the only thing holding the trailer's place off the map edge.
+            if (tractor.isOffBoard() || trailer.isOffBoard()) {
+                LobbyErrors.showNoDetachOffBoard(clientgui.getFrame());
+                return;
+            }
+            // Copy the ids: disconnectUnit drops the detached trailers from this list as it works, and walking
+            // the live view afterwards fails with a ConcurrentModificationException.
+            List<Integer> otherTowedUnitIds = new ArrayList<>(tractor.getAllTowedUnits());
             tractor.disconnectUnit(trailer.getId());
             updateCandidates.add(trailer);
             updateCandidates.add(tractor);
@@ -1817,16 +1940,43 @@ public class ChatLounge extends AbstractPhaseDisplay
      * Pop up the dialog to load a mek
      */
     private void addUnit() {
-        Client c = getSelectedClient();
         clientgui.getMekSelectorDialog().updateOptionValues();
-        clientgui.getMekSelectorDialog().setPlayerFromClient(c);
+        clientgui.getMekSelectorDialog().setPlayerFrom(permittedHighlightedPlayer());
         clientgui.getMekSelectorDialog().setVisible(true);
     }
 
     private void createArmy() {
-        Client c = getSelectedClient();
-        clientgui.getRandomArmyDialog().setPlayerFromClient(c);
+        clientgui.getRandomArmyDialog().setPlayerFrom(permittedHighlightedPlayer());
         clientgui.getRandomArmyDialog().setVisible(true);
+    }
+
+    /**
+     * The highlighted player, when the local player may add units to them.
+     *
+     * <p>Somebody who has just connected may well find the host highlighted, because the table lists players in
+     * the order they joined. Handing the host to a unit chooser would make it open on the host - and units picked
+     * without a second look would land in the host's force. So the highlighted player is passed on only when the
+     * local player may give them units; otherwise nobody is asked for and the chooser stays on the person using
+     * it.</p>
+     *
+     * @return the highlighted player when units may be added to them, otherwise {@code null}
+     */
+    private @Nullable Player permittedHighlightedPlayer() {
+        Player highlighted = getSelectedPlayer();
+        if (highlighted == null) {
+            LOGGER.info("[GMAddUnit] {} pressed a unit button with nobody highlighted; the chooser stays where it was",
+                  localPlayer().getName());
+            return null;
+        }
+        if (!mayActForPlayer(highlighted)) {
+            LOGGER.info("[GMAddUnit] {} pressed a unit button with {} highlighted, whom they may not add units to; "
+                        + "the chooser stays on {}", localPlayer().getName(), highlighted.getName(),
+                  localPlayer().getName());
+            return null;
+        }
+        LOGGER.info("[GMAddUnit] {} pressed a unit button with {} highlighted; asking the chooser for them",
+              localPlayer().getName(), highlighted.getName());
+        return highlighted;
     }
 
     public void loadRandomNames() {
@@ -1848,9 +1998,37 @@ public class ChatLounge extends AbstractPhaseDisplay
         clientgui.getClient().sendServerChat(Player.PLAYER_NONE, msg);
     }
 
+    /**
+     * Assigns the double-clicked entry of the available-boards list to the first board slot, as if it had been
+     * dragged onto the map preview button. The map preview then shows the board through the usual refresh.
+     *
+     * @param listIndex the index of the double-clicked entry in the available-boards list
+     */
+    private void selectBoardFromList(int listIndex) {
+        String boardName = lisBoardsAvailable.getModel().getElementAt(listIndex);
+        LOGGER.debug("[LobbyBoard] double-click assigns {} to the first board slot", boardName);
+        changeMapDnD(boardName, mapButtons.getFirst());
+    }
+
     //
     // GameListener
     //
+    @Override
+    public void gameBoardNew(GameBoardNewEvent e) {
+        if (isIgnoringEvents()) {
+            return;
+        }
+        // The server built (or discarded) the lobby battlefield - update an open preview to match.
+        // This event arrives on the network thread; the preview is Swing, so hop onto the EDT.
+        LOGGER.debug("[LobbyBoard] board {} received from the server ({}x{})", e.getBoardId(),
+              e.getNewBoard().getWidth(), e.getNewBoard().getHeight());
+        SwingUtilities.invokeLater(() -> {
+            if ((boardPreviewW != null) && boardPreviewW.isVisible()) {
+                previewGameBoard();
+            }
+        });
+    }
+
     @Override
     public void gamePlayerChange(GamePlayerChangeEvent e) {
         if (isIgnoringEvents()) {
@@ -1988,29 +2166,29 @@ public class ChatLounge extends AbstractPhaseDisplay
                 toggleCompact();
             } else if (ev.getSource().equals(butLoadList)) {
                 // Allow the player to replace their current list of entities with a list from a file.
-                Client c = getSelectedClient();
-                if (c == null) {
+                Player selectedPlayer = getSelectedPlayer();
+                if ((selectedPlayer == null) || !mayActForPlayer(selectedPlayer)) {
                     clientgui.doAlertDialog(Messages.getString("ChatLounge.ImproperCommand"),
                           Messages.getString("ChatLounge.SelectBotOrPlayer"));
                     return;
                 }
-                clientgui.loadListFile(c.getLocalPlayer());
+                clientgui.loadListFile(selectedPlayer);
 
             } else if (ev.getSource().equals(butSaveList) || ev.getSource().equals(butPrintList)) {
                 // Allow the player to save their current
                 // list of entities to a file.
-                Client c = getSelectedClient();
-                if (c == null) {
+                Player selectedPlayer = getSelectedPlayer();
+                if ((selectedPlayer == null) || !mayActForPlayer(selectedPlayer)) {
                     clientgui.doAlertDialog(Messages.getString("ChatLounge.ImproperCommand"),
                           Messages.getString("ChatLounge.SelectBotOrPlayer"));
                     return;
                 }
-                ArrayList<Entity> entities = c.getGame().getPlayerEntities(c.getLocalPlayer(), false);
+                ArrayList<Entity> entities = client().getGame().getPlayerEntities(selectedPlayer, false);
                 for (Entity entity : entities) {
                     entity.setForceString(game().getForces().forceStringFor(entity));
                 }
                 if (ev.getSource().equals(butSaveList)) {
-                    clientgui.saveListFile(entities, c.getLocalPlayer().getName());
+                    clientgui.saveListFile(entities, selectedPlayer.getName());
                 } else {
                     clientgui.printList(entities, (JButton) ev.getSource());
                 }
@@ -2042,6 +2220,10 @@ public class ChatLounge extends AbstractPhaseDisplay
 
             } else if (ev.getSource().equals(butBoardPreview)) {
                 previewGameBoard();
+
+            } else if (ev.getSource().equals(butGenerateBattlefield)) {
+                LOGGER.debug("[LobbyBoard] requesting battlefield generation from the server");
+                client().sendLobbyBoardGenerationRequest();
 
             } else if (ev.getSource().equals(comMapSizes)) {
                 if (Messages.getString("ChatLounge.CustomMapSize").equals(comMapSizes.getSelectedItem())) {
@@ -2381,7 +2563,11 @@ public class ChatLounge extends AbstractPhaseDisplay
             victoryConditionsDialog = new VictoryConditionsDialog(clientgui);
         }
         victoryConditionsDialog.refreshLobbyState();
-        if (victoryConditionsDialog.showDialog() == DialogResult.CONFIRMED) {
+        DialogResult dialogResult = victoryConditionsDialog.showDialog();
+        // window sizes and positions normally persist only on a clean exit; mission setup is worth keeping
+        // even when the process is killed, so save the preferences when this dialog closes
+        MegaMek.getMMPreferences().saveToFile(SuiteConstants.MM_PREFERENCES_FILE);
+        if (dialogResult == DialogResult.CONFIRMED) {
             Vector<IBasicOption> changedOptions = victoryConditionsDialog.getChangedVictoryOptions();
             if (!changedOptions.isEmpty()) {
                 clientgui.getClient().sendGameOptions(victoryConditionsDialog.getPassword(), changedOptions);
@@ -2413,7 +2599,8 @@ public class ChatLounge extends AbstractPhaseDisplay
         var bcd = new BotConfigDialog(clientgui.getFrame(),
               bot.getLocalPlayer().getName(),
               bot.getBehaviorSettings(),
-              clientgui);
+              clientgui,
+              bot.getAIType());
         bcd.setVisible(true);
         if (bcd.getResult() == DialogResult.CONFIRMED) {
             bot.setBehaviorSettings(bcd.getBehaviorSettings());
@@ -2614,6 +2801,38 @@ public class ChatLounge extends AbstractPhaseDisplay
         }
     }
 
+    /**
+     * Whether the local player may act on the given player's force.
+     *
+     * <p>The same rule the unit choosers use, asked here as well: their chooser only offers players it is willing
+     * to act for, so the rule is enforced by what is in the list. The unit list buttons and the unit choosers act on
+     * whoever is highlighted in the player table, which is anyone at all, so they have to ask.</p>
+     *
+     * @param player The player whose force is to be acted on
+     *
+     * @return {@code true} when the local player may add units to, load or save that player's force
+     */
+    private boolean mayActForPlayer(Player player) {
+        return UnitRecipients.mayAddUnitsTo(localPlayer(), player, clientgui.getLocalBots().keySet());
+    }
+
+    /**
+     * The player highlighted in the player table, whoever is running them.
+     *
+     * <p>Separate from {@link #getSelectedClient()} because most of what the lobby does to a player needs only
+     * the player: units are owned by a player and sent over this machine's own connection. A remote human has no
+     * client here, so anything that asks for one gets nothing back and quietly does the work for the local player
+     * instead.</p>
+     *
+     * @return the selected player, or {@code null} when no row is selected
+     */
+    @Nullable Player getSelectedPlayer() {
+        if (tablePlayers.getSelectedRowCount() == 0) {
+            return null;
+        }
+        return playerModel.getPlayerAt(tablePlayers.getSelectedRow());
+    }
+
     Client getSelectedClient() {
         if (tablePlayers.getSelectedRowCount() == 0) {
             return null;
@@ -2660,6 +2879,7 @@ public class ChatLounge extends AbstractPhaseDisplay
         butAddBot.removeActionListener(lobbyListener);
         butArmy.removeActionListener(lobbyListener);
         butBoardPreview.removeActionListener(lobbyListener);
+        butGenerateBattlefield.removeActionListener(lobbyListener);
         butBotSettings.removeActionListener(lobbyListener);
         butCompact.removeActionListener(lobbyListener);
         butConditions.removeActionListener(lobbyListener);
@@ -3121,17 +3341,43 @@ public class ChatLounge extends AbstractPhaseDisplay
         }
 
         @Override
+        public void mousePressed(MouseEvent e) {
+            maybeShowPopup(e);
+        }
+
+        @Override
         public void mouseReleased(MouseEvent e) {
-            if (lisBoardsAvailable.isEnabled()) {
-                // If a mouse button is pressed over a map,
-                // show the board selection popup
-                int index = lisBoardsAvailable.locationToIndex(e.getPoint());
-                if (index != -1 && lisBoardsAvailable.getCellBounds(index, index).contains(e.getPoint())) {
-                    if (!lisBoardsAvailable.isSelectedIndex(index)) {
-                        lisBoardsAvailable.setSelectedIndex(index);
-                    }
-                    showPopup(e);
+            maybeShowPopup(e);
+        }
+
+        /**
+         * Shows the board selection popup on a right-click (checked on both press and release, as the popup
+         * trigger is platform-dependent). Left clicks are left alone so that they select boards and can form
+         * a double-click, which opens the board preview instead.
+         */
+        private void maybeShowPopup(MouseEvent e) {
+            if (!e.isPopupTrigger() || !lisBoardsAvailable.isEnabled()) {
+                return;
+            }
+            int index = lisBoardsAvailable.locationToIndex(e.getPoint());
+            if ((index != -1) && lisBoardsAvailable.getCellBounds(index, index).contains(e.getPoint())) {
+                if (!lisBoardsAvailable.isSelectedIndex(index)) {
+                    lisBoardsAvailable.setSelectedIndex(index);
                 }
+                showPopup(e);
+            }
+        }
+
+        @Override
+        public void mouseClicked(MouseEvent e) {
+            boolean isDoubleClick = SwingUtilities.isLeftMouseButton(e) && (e.getClickCount() == 2);
+            if (!lisBoardsAvailable.isEnabled() || !isDoubleClick) {
+                return;
+            }
+            int index = lisBoardsAvailable.locationToIndex(e.getPoint());
+            if ((index != -1) && lisBoardsAvailable.getCellBounds(index, index).contains(e.getPoint())) {
+                closePopup();
+                selectBoardFromList(index);
             }
         }
 

@@ -56,15 +56,7 @@ import megamek.client.ui.util.PlayerColour;
 import megamek.client.ui.util.ViewFormatting;
 import megamek.codeUtilities.StringUtility;
 import megamek.common.*;
-import megamek.common.actions.AbstractAttackAction;
-import megamek.common.actions.ChargeAttackAction;
-import megamek.common.actions.DfaAttackAction;
-import megamek.common.actions.DisplacementAttackAction;
-import megamek.common.actions.EntityAction;
-import megamek.common.actions.PushAttackAction;
-import megamek.common.actions.TeleMissileAttackAction;
-import megamek.common.actions.WeaponAttackAction;
-import megamek.common.actions.WoodsClearingAttackAction;
+import megamek.common.actions.*;
 import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.battleArmor.BattleArmorHandles;
@@ -119,9 +111,10 @@ import megamek.common.preference.PreferenceManager;
 import megamek.common.rolls.PilotingRollData;
 import megamek.common.rolls.Roll;
 import megamek.common.rolls.TargetRoll;
+import megamek.common.rules.totalwarfare.TWRulesManager;
 import megamek.common.turns.TurnOrdered;
-import megamek.common.util.UUIDUtil;
 import megamek.common.util.RoundWeight;
+import megamek.common.util.UUIDUtil;
 import megamek.common.weapons.AlamoMissileWeapon;
 import megamek.common.weapons.TeleMissileTracker;
 import megamek.common.weapons.Weapon;
@@ -252,6 +245,8 @@ public abstract class Entity extends TurnOrdered
 
     public static final long ETYPE_COMBAT_VEHICLE_ESCAPE_POD = 1L << 31;
 
+    public static final long ETYPE_BATTLEFIELD_SUPPORT_ASSET = 1L << 32;
+
     public static final int BLOOD_STALKER_TARGET_CLEARED = -2;
 
     public static final int LOC_NONE = -1;
@@ -260,9 +255,12 @@ public abstract class Entity extends TurnOrdered
     public static final int MAX_C3_NODES = 12;
     public static final int MAX_C3i_NODES = 6;
     public static final int MAX_NOVA_CEWS_NODES = 3;
+    /** A C3 Master computer controls one to three C3 Slaves or one to three C3 Masters (CR p.198). */
+    public static final int MAX_C3M_SUBORDINATES = 3;
+    /** A C3 Emergency Master overloads after this many operating turns (TO:AUE p.110). */
+    public static final int C3EM_MAX_OPERATING_TURNS = 6;
     public static final String C3_NETWORK_ID_SEPARATOR = ".";
 
-    // PLAYTEST3 isC3ecmAffected
     protected boolean isC3ecmAffected = false;
 
     public static final int GRAPPLE_BOTH = 0;
@@ -568,6 +566,22 @@ public abstract class Entity extends TurnOrdered
     protected String c3NetIdString = null;
     protected int c3Master = NONE;
     protected int c3CompanyMasterIndex = LOC_DESTROYED;
+
+    /**
+     * The master this unit most recently lost to destruction or damage - recorded when the lazy cleanup in
+     * {@link #getC3Master()} clears {@code c3Master}, so the C3 Emergency Master takeover (TO:AUE p.110) can still
+     * identify the dead master's network after the pointer is gone.
+     */
+    protected int c3MasterLostId = NONE;
+
+    /** True while this unit's C3 Emergency Master has taken over as lance master (TO:AUE p.110). */
+    protected boolean c3emActive = false;
+
+    /** Operating turns the C3 Emergency Master has used; at {@link #C3EM_MAX_OPERATING_TURNS} it overloads. */
+    protected int c3emOperatingTurns = 0;
+
+    /** The master unit the C3 Emergency Master substituted for, so an ECM-jammed master can resume afterward. */
+    protected int c3emOriginalMasterId = NONE;
     private String c3UUID = null;
     private String c3MasterIsUUID = null;
     private final String[] c3iUUIDs = new String[MAX_C3i_NODES];
@@ -1092,7 +1106,7 @@ public abstract class Entity extends TurnOrdered
     private boolean hasFleeZone = false;
     private HexArea fleeZone = HexArea.EMPTY_AREA;
 
-    /**
+     /**
      * Generates a new, blank, entity.
      */
     public Entity() {
@@ -1131,6 +1145,7 @@ public abstract class Entity extends TurnOrdered
         offBoardShotObservers = new HashSet<>();
         incomingGuidedAttacks = new ArrayList<>();
         carriedObjects = new HashMap<>();
+
     }
 
     /**
@@ -1341,6 +1356,8 @@ public abstract class Entity extends TurnOrdered
                 }
             }
         }
+        // Weapons may be linked to a connected trailer's ammo bin, which arrives here as a detached copy.
+        TrainAmmoSharing.relinkExternalAmmo(this, game);
     }
 
     /**
@@ -1773,8 +1790,9 @@ public abstract class Entity extends TurnOrdered
         String structureName = (structureType == EquipmentType.T_STRUCTURE_UNKNOWN)
               ? Messages.getString("CompositeTechLevel.component.internalStructure")
               : Messages.getString("CompositeTechLevel.component.internalStructureNamed",
-                    EquipmentType.getStructureTypeName(structureType, isClanStructure));
-        techLevel.addComponent(EquipmentType.getStructureTechAdvancement(structureType, isClanStructure), structureName);
+              EquipmentType.getStructureTypeName(structureType, isClanStructure));
+        techLevel.addComponent(EquipmentType.getStructureTechAdvancement(structureType, isClanStructure),
+              structureName);
     }
 
     public int getRecoveryTurn() {
@@ -2229,9 +2247,9 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Returns true if this entity is currently climbing or dangling from a cliff face (TO:AR p.20).
-     * Both climbing and dangling entities have the same combat restrictions
-     * (rear weapons only, no physical attacks, -2 to-hit target modifier).
+     * Returns true if this entity is currently climbing or dangling from a cliff face (TO:AR p.20). Both climbing and
+     * dangling entities have the same combat restrictions (rear weapons only, no physical attacks, -2 to-hit target
+     * modifier).
      */
     public boolean isClimbing() {
         return climbing || dangling;
@@ -2353,23 +2371,56 @@ public abstract class Entity extends TurnOrdered
         return getCrew() == null || (getCrew().isCrewTypeNone());
     }
 
+    /**
+     * When the elements the game has don't match the entity, re-add them
+     */
+    private void renumerateDisplacementAttacks() {
+        if (game != null) {
+            Enumeration<AttackAction> attackActions = game.getDisplacementAttacks();
+            if (attackActions != null) {
+                while (attackActions.hasMoreElements()) {
+                    AttackAction attack = attackActions.nextElement();
+                    if (attack instanceof DisplacementAttackAction && attack.getEntityId() == id) {
+                        displacementAttack = (DisplacementAttackAction) attack;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     public boolean isCharging() {
+        if (displacementAttack == null) {
+            renumerateDisplacementAttacks();
+        }
         return displacementAttack instanceof ChargeAttackAction;
     }
 
     public boolean isPushing() {
+        if (displacementAttack == null) {
+            renumerateDisplacementAttacks();
+        }
         return displacementAttack instanceof PushAttackAction;
     }
 
     public boolean isMakingDfa() {
+        if (displacementAttack == null) {
+            renumerateDisplacementAttacks();
+        }
         return displacementAttack instanceof DfaAttackAction;
     }
 
     public boolean hasDisplacementAttack() {
+        if (displacementAttack == null) {
+            renumerateDisplacementAttacks();
+        }
         return displacementAttack != null;
     }
 
     public DisplacementAttackAction getDisplacementAttack() {
+        if (displacementAttack == null) {
+            renumerateDisplacementAttacks();
+        }
         return displacementAttack;
     }
 
@@ -3347,7 +3398,8 @@ public abstract class Entity extends TurnOrdered
                   (ammoType == AmmoType.AmmoTypeEnum.PAC)) &&
                   mounted.isJammed() &&
                   !mounted.isDestroyed() &&
-                  gameOptions().booleanOption(OptionsConstants.ADVANCED_COMBAT_UNJAM_UAC)) {
+                  gameOptions().booleanOption(OptionsConstants.ADVANCED_COMBAT_UNJAM_UAC) &&
+                  game.rulesManager.getRulesWeapons().canUACsJam()) {
                 return true;
             }
         }
@@ -5067,26 +5119,11 @@ public abstract class Entity extends TurnOrdered
                 return;
             }
         }
-        // Check the unit towing this one for ammo
-        if (getTowedBy() != Entity.NONE) {
-            Entity ahead = game.getEntity(getTowedBy());
-            if (ahead != null) {
-                for (AmmoMounted towedByAmmo : ahead.getAmmo()) {
-                    if (loadWeaponWithSameAmmo(mounted, towedByAmmo)) {
-                        return;
-                    }
-                }
-            }
-        }
-        // Then check the unit towed by this one for ammo
-        if (getTowing() != Entity.NONE) {
-            Entity behind = game.getEntity(getTowing());
-            if (behind != null) {
-                for (AmmoMounted towingAmmo : behind.getAmmo()) {
-                    if (loadWeaponWithSameAmmo(mounted, towingAmmo)) {
-                        return;
-                    }
-                }
+        // Then the units coupled to this one. Uses the same rule as the ammo dropdown and the server's validation,
+        // so the automatic reload cannot reach bins the player is not offered, or miss ones they are.
+        for (AmmoMounted trainAmmo : TrainAmmoSharing.getSharedAmmo(this)) {
+            if (loadWeaponWithSameAmmo(mounted, trainAmmo)) {
+                return;
             }
         }
         // fall back to use any ammo
@@ -6213,28 +6250,28 @@ public abstract class Entity extends TurnOrdered
     /**
      * Does the Mek have an active shield This should only be called after hasShield has been called.
      */
-    public boolean hasActiveShield(int location, boolean rear) {
+    public boolean hasRaisedShield(int location, boolean rear) {
         return true;
     }
 
     /**
      * Does the Mek have an active shield This should only be called by hasActiveShield(location, rear)
      */
-    public boolean hasActiveShield(int location) {
+    public boolean hasRaisedShield(int location) {
         return false;
     }
 
     /**
      * Does the Mek have a passive shield This should only be called after hasShield has been called.
      */
-    public boolean hasPassiveShield(int location, boolean rear) {
+    public boolean hasLoweredShield(int location, boolean rear) {
         return false;
     }
 
     /**
      * Does the Mek have a passive shield This should only be called by hasPassiveShield(location, rear)
      */
-    public boolean hasPassiveShield(int location) {
+    public boolean hasLoweredShield(int location) {
         return false;
     }
 
@@ -6453,7 +6490,10 @@ public abstract class Entity extends TurnOrdered
         if (!isShutDown()) {
             for (MiscMounted m : getMisc()) {
                 MiscType type = m.getType();
-                if (type.hasFlag(MiscType.F_ECM) && !m.isInoperable()) {
+                if (type == null) {
+                    continue;
+                }
+                if (type.hasFlag(MiscType.F_ECM) && !m.isInoperable() && !m.isModeTurnedOff()) {
                     if (type.hasFlag(MiscType.F_SINGLE_HEX_ECM)) {
                         return 0;
                     }
@@ -6494,18 +6534,15 @@ public abstract class Entity extends TurnOrdered
             return false;
         }
         for (MiscMounted m : getMisc()) {
-            if (m.getType().hasFlag(MiscType.F_BAP)) {
+            MiscType type = m.getType();
+            if ((type != null) && type.hasFlag(MiscType.F_BAP)) {
 
-                if (!m.isInoperable()) {
-                    // Beagle Isn't affected by normal ECM
-                    if (m.getType().getName().equals("Beagle Active Probe")) {
-                        return (game == null) ||
-                              !checkECM ||
-                              !ComputeECM.isAffectedByAngelECM(this, getPosition(), getPosition());
-                    }
-                    return !checkECM ||
-                          (game == null) ||
-                          !ComputeECM.isAffectedByECM(this, getPosition(), getPosition());
+                // A probe the player has switched off provides no sensing (activation/deactivation rules); for a
+                // Watchdog/Nova CEWS the shared "Off" mode silences the probe half along with the rest of the suite.
+                if (!m.isInoperable() && !m.isModeTurnedOff()) {
+                    return (game == null) ||
+                          Game.rulesManager.getRulesEquipment().isBAPActive(checkECM, m.getType(),
+                                this, getPosition());
                 }
             }
         }
@@ -6594,7 +6631,10 @@ public abstract class Entity extends TurnOrdered
 
         for (MiscMounted m : getMisc()) {
             MiscType type = m.getType();
-            if (type.hasFlag(MiscType.F_BAP) && !m.isInoperable()) {
+            if (type == null) {
+                continue;
+            }
+            if (type.hasFlag(MiscType.F_BAP) && !m.isInoperable() && !m.isModeTurnedOff()) {
                 // Quirk bonus is only 2 if equipped with BAP
                 if (quirkBonus > 0) {
                     quirkBonus = 2;
@@ -6608,20 +6648,20 @@ public abstract class Entity extends TurnOrdered
                 if (m.getName().equals("Bloodhound Active Probe (THB)") || m.getName().equals(Sensor.BAP)) {
                     return 8 + cyberProbeBonus + quirkBonus + spaBonus;
                 }
-                if ((m.getType()).getInternalName().equals(Sensor.CLAN_AP) ||
-                      (m.getType()).getInternalName().equals(Sensor.WATCHDOG) ||
-                      (m.getType()).getInternalName().equals(Sensor.NOVA) ||
-                      (m.getType()).getInternalName().equals(Sensor.CL_BA_LIGHT_AP)) {
+                String internalName = type.getInternalName();
+                if (internalName.equals(Sensor.CLAN_AP) ||
+                      internalName.equals(Sensor.WATCHDOG) ||
+                      internalName.equals(Sensor.NOVA) ||
+                      internalName.equals(Sensor.CL_BA_LIGHT_AP)) {
                     return 5 + cyberProbeBonus + quirkBonus + spaBonus;
                 }
-                if ((m.getType()).getInternalName().equals(Sensor.LIGHT_AP)) {
+                if (internalName.equals(Sensor.LIGHT_AP)) {
                     return 3 + cyberProbeBonus + quirkBonus + spaBonus;
                 }
-                if ((m.getType()).getInternalName().equals(Sensor.IS_BA_LIGHT_AP)) {
+                if (internalName.equals(Sensor.IS_BA_LIGHT_AP)) {
                     return 4 + cyberProbeBonus + quirkBonus + spaBonus;
                 }
-                if (m.getType().getInternalName().equals(Sensor.IS_IMPROVED) ||
-                      (m.getType().getInternalName().equals(Sensor.CL_IMPROVED))) {
+                if (internalName.equals(Sensor.IS_IMPROVED) || internalName.equals(Sensor.CL_IMPROVED)) {
                     return 2 + cyberProbeBonus + quirkBonus + spaBonus;
                 }
                 return 4 + cyberProbeBonus + quirkBonus + spaBonus;// everything else should be
@@ -6794,12 +6834,75 @@ public abstract class Entity extends TurnOrdered
     /**
      * @return True if this unit has a C3 Slave.
      */
+    /** @return True if this unit mounts an operable C3 Emergency Master that has not overloaded (TO:AUE p.110). */
+    public boolean hasC3EmergencyMaster() {
+        if (isShutDown() || isOffBoard() || isC3EmergencyMasterOverloaded()) {
+            return false;
+        }
+        for (MiscMounted mounted : getMisc()) {
+            if (mounted.getType().hasFlag(MiscType.F_C3EM) && !mounted.isInoperable()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return True while this unit's C3 Emergency Master has taken over as a lance master. */
+    public boolean isC3EmergencyMasterActive() {
+        return c3emActive && hasC3EmergencyMaster();
+    }
+
+    public void setC3EmergencyMasterActive(boolean active) {
+        c3emActive = active;
+    }
+
+    /** @return Operating turns the C3 Emergency Master has used ({@link #C3EM_MAX_OPERATING_TURNS} = overload). */
+    public int getC3EmergencyMasterOperatingTurns() {
+        return c3emOperatingTurns;
+    }
+
+    public void setC3EmergencyMasterOperatingTurns(int operatingTurns) {
+        c3emOperatingTurns = operatingTurns;
+    }
+
+    /** @return True once the C3 Emergency Master has burned all its operating turns - dead for the scenario. */
+    public boolean isC3EmergencyMasterOverloaded() {
+        return c3emOperatingTurns >= C3EM_MAX_OPERATING_TURNS;
+    }
+
+    /** @return The id of the master the C3 Emergency Master substituted for, or {@code NONE}. */
+    public int getC3EmergencyOriginalMasterId() {
+        return c3emOriginalMasterId;
+    }
+
+    public void setC3EmergencyOriginalMasterId(int masterId) {
+        c3emOriginalMasterId = masterId;
+    }
+
+    /** @return The id of the master this unit lost to destruction or damage, or {@code NONE}. Not cleared by the
+     *       lazy cleanup in {@link #getC3Master()}, so takeover logic can identify a dead master's network. */
+    public int getC3MasterLostId() {
+        return c3MasterLostId;
+    }
+
+    public void setC3MasterLostId(int masterId) {
+        c3MasterLostId = masterId;
+    }
+
     public boolean hasC3S() {
         if (isShutDown() || isOffBoard()) {
             return false;
         }
+        // An ACTIVE C3 Emergency Master functions as a master, not a slave (TO:AUE p.110)
+        if (c3emActive) {
+            return false;
+        }
         for (MiscMounted m : getMisc()) {
             if ((m.getType().hasFlag(MiscType.F_C3S) || m.getType().hasFlag(MiscType.F_C3SBS)) && !m.isInoperable()) {
+                // An overloaded C3 Emergency Master is dead as master AND slave; a separate plain C3S still works
+                if (m.getType().hasFlag(MiscType.F_C3EM) && isC3EmergencyMasterOverloaded()) {
+                    continue;
+                }
                 return true;
             }
         }
@@ -6872,6 +6975,10 @@ public abstract class Entity extends TurnOrdered
         if (isShutDown() || isOffBoard()) {
             return false;
         }
+        // An ACTIVE C3 Emergency Master functions as a C3 Master (TO:AUE p.110)
+        if (isC3EmergencyMasterActive()) {
+            return true;
+        }
         for (WeaponMounted m : getWeaponList()) {
             if ((m.getType().hasFlag(WeaponType.F_C3M) || m.getType().hasFlag(WeaponType.F_C3MBS)) &&
                   !m.isInoperable()) {
@@ -6925,6 +7032,27 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
+     * @return The number of operable C3 Master computers (standard or boosted) mounted on this unit. Units carrying
+     *       two to four C3 Masters can act as consolidated company nodes: one computer provides the company-level
+     *       link while each additional computer runs a lance of slaves (CR p.199, Configurations 2-4). Ignores
+     *       shutdown/off-board state - callers that care use {@link #hasC3M()} or {@link #hasC3MM()} first.
+     */
+    public int getOperableC3MCount() {
+        int count = 0;
+        for (WeaponMounted mounted : getWeaponList()) {
+            if ((mounted.getType().hasFlag(WeaponType.F_C3M) || mounted.getType().hasFlag(WeaponType.F_C3MBS))
+                  && !mounted.isInoperable()) {
+                count++;
+            }
+        }
+        // An ACTIVE C3 Emergency Master counts as one master computer (TO:AUE p.110)
+        if (isC3EmergencyMasterActive()) {
+            count++;
+        }
+        return count;
+    }
+
+    /**
      * @return True if this unit has any type of standard C3 computer (not C3i), TM p.209.
      */
     public boolean hasC3() {
@@ -6932,22 +7060,28 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * @return True if this unit has an active Nova CEWS that can communicate. Returns false if the unit is shutdown,
-     *       off board, or the Nova CEWS is inoperable/offline.
+     * @return True if this unit has an active Nova CEWS that can communicate. Returns {@code false} if the unit is
+     *       shutdown, off board, or the Nova CEWS is inoperable or switched to "Off" by the player.
      */
     public boolean hasActiveNovaCEWS() {
         if (isShutDown() || isOffBoard()) {
             return false;
-        } else {
-            return getMisc().stream()
-                  .filter(Mounted::isOperable)
-                  .anyMatch(m -> m.getType().hasFlag(MiscType.F_NOVA));
         }
+        for (MiscMounted mounted : getMisc()) {
+            MiscType miscType = mounted.getType();
+            if ((miscType != null) && miscType.hasFlag(MiscType.F_NOVA)
+                  && mounted.isOperable() && !mounted.isModeTurnedOff()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * @return True if this unit has a Nova CEWS that can network (not destroyed/breached, not shutdown, not offboard).
-     *       Does NOT check ECM mode - networking works regardless of Off/ECM mode setting.
+     *       Does NOT check the "Off" mode - network membership (net id, partner UUIDs) survives deactivation so the
+     *       previous network is restored when the CEWS is switched back on; use {@link #hasActiveNovaCEWS()} for
+     *       whether the system currently functions.
      */
     public boolean hasNovaCEWS() {
         if (isShutDown() || isOffBoard()) {
@@ -7023,7 +7157,8 @@ public abstract class Entity extends TurnOrdered
                 c3NetIdString = "C3" + C3_NETWORK_ID_SEPARATOR + getId();
             } else if (hasC3i()) {
                 c3NetIdString = "C3i" + C3_NETWORK_ID_SEPARATOR + getId();
-            } else if (hasActiveNovaCEWS()) {
+            } else if (hasNovaCEWS()) {
+                // presence-based so a Nova switched to "Off" still establishes its network identity
                 c3NetIdString = "C3Nova" + C3_NETWORK_ID_SEPARATOR + getId();
             } else if (hasNavalC3()) {
                 c3NetIdString = "NC3" + C3_NETWORK_ID_SEPARATOR + getId();
@@ -7178,39 +7313,27 @@ public abstract class Entity extends TurnOrdered
      * @return a non-negative <code>int</code> value.
      */
     public int calculateFreeC3MNodes() {
-        int nodes = 0;
-        if (hasC3MM()) {
-            nodes = 2;
-            if (game != null) {
-                for (Entity e : game.getEntitiesVector()) {
-                    if (e.hasC3M() && (e != this)) {
-                        final Entity m = e.getC3Master();
-                        if (equals(m)) {
-                            nodes--;
-                        }
-                        if (nodes <= 0) {
-                            return 0;
-                        }
-                    }
-                }
-            }
-        } else if (hasC3M() && C3MasterIs(this)) {
-            nodes = 3;
-            if (game != null) {
-                for (Entity e : game.getEntitiesVector()) {
-                    if (e.hasC3() && (e != this)) {
-                        final Entity m = e.getC3Master();
-                        if (equals(m)) {
-                            nodes--;
-                        }
-                        if (nodes <= 0) {
-                            return 0;
-                        }
+        if (!hasC3MM() && !(hasC3M() && C3MasterIs(this))) {
+            return 0;
+        }
+        // The company computer controls up to three masters (CR p.198). Sibling computers occupy company links
+        // only while they actually run a lance of slaves - idle computers do not count, so a multi-master unit
+        // can also head the smaller configurations (a triple-master heading Configuration 1 keeps two idle).
+        int slaveDependents = 0;
+        int masterDependents = 0;
+        if (game != null) {
+            for (Entity e : game.getEntitiesVector()) {
+                if (e.hasC3() && (e != this) && equals(e.getC3Master())) {
+                    if (e.hasC3S()) {
+                        slaveDependents++;
+                    } else {
+                        masterDependents++;
                     }
                 }
             }
         }
-        return nodes;
+        int lanceComputersInUse = (slaveDependents + MAX_C3M_SUBORDINATES - 1) / MAX_C3M_SUBORDINATES;
+        return Math.max(0, MAX_C3M_SUBORDINATES - lanceComputersInUse - masterDependents);
     }
 
     /**
@@ -7236,23 +7359,32 @@ public abstract class Entity extends TurnOrdered
                 }
             }
         } else if (hasC3M()) {
-            nodes = 3;
+            // Slave capacity: a lance master runs one lance of three - in an All-C3-Master lance (CR p.199) the
+            // masters fill the slave slots. Only the designated company commander consolidates: each of its
+            // computers not needed for the company link and not matched by an external master runs a lance of
+            // slaves (CR p.199: up to 3 slaves for two C3M, 6 for three, 9 for four). Idle computers are allowed,
+            // so a multi-master unit heading a smaller configuration simply leaves computers unused; a subordinate
+            // or undesignated multi-master gets a single lance (CR p.198: the diagram shows "the only four ways"
+            // a network forms).
+            int slaveDependents = 0;
+            int masterDependents = 0;
             if (game != null) {
                 for (Entity e : game.getEntitiesVector()) {
-                    if (e.hasC3() && !equals(e)) {
-                        final Entity m = e.getC3Master();
-                        if (equals(m)) {
-                            // If this unit is a company commander, and has two C3 Master computers, only count C3
-                            // Slaves here.
-                            if (!C3MasterIs(this) || !hasC3MM() || e.hasC3S()) {
-                                nodes--;
-                            }
-                        }
-                        if (nodes <= 0) {
-                            return 0;
+                    if (e.hasC3() && !equals(e) && equals(e.getC3Master())) {
+                        if (e.hasC3S()) {
+                            slaveDependents++;
+                        } else {
+                            masterDependents++;
                         }
                     }
                 }
+            }
+            if (C3MasterIs(this)) {
+                int usableLanceComputers = Math.max(0,
+                      Math.min(getOperableC3MCount() - 1, MAX_C3M_SUBORDINATES - masterDependents));
+                nodes = Math.max(0, (MAX_C3M_SUBORDINATES * usableLanceComputers) - slaveDependents);
+            } else {
+                nodes = Math.max(0, MAX_C3M_SUBORDINATES - slaveDependents - masterDependents);
             }
         } else if (hasActiveNovaCEWS()) {
             nodes = MAX_NOVA_CEWS_NODES - 1;
@@ -7280,8 +7412,8 @@ public abstract class Entity extends TurnOrdered
         while ((master != null) &&
               !master.equals(m) &&
               master.hasC3()) {
-            // PLAYTEST3 broke out the logic so we return the master, even with ECM in play
-            if (game.getOptions().booleanOption(OptionsConstants.PLAYTEST_3)) {
+            if (Game.rulesManager.getRulesC3().c3AllowedWithECM()) {
+                // Even with ECM we can always talk to the master
                 m = master;
                 master = m.getC3Master();
             } else if ((m.hasBoostedC3() &&
@@ -7317,6 +7449,14 @@ public abstract class Entity extends TurnOrdered
      *       <code>null</code>. If the value master
      *       unit has shut down, then the value will be non-<code>null</code> after the master unit restarts.
      */
+    /** Clears the c3Master pointer while recording which master was lost, for the C3EM takeover (TO:AUE p.110). */
+    private void rememberLostC3Master() {
+        if (c3Master > NONE) {
+            c3MasterLostId = c3Master;
+        }
+        c3Master = NONE;
+    }
+
     public Entity getC3Master() {
         if (c3Master == NONE) {
             return null;
@@ -7327,7 +7467,7 @@ public abstract class Entity extends TurnOrdered
             Entity eMaster = game.getEntity(c3Master);
             // Have we lost our C3Master?
             if (eMaster == null) {
-                c3Master = NONE;
+                rememberLostC3Master();
             }
             // If our master is shut down, don't clear this slave's setting.
             else if (eMaster.isShutDown()) {
@@ -7335,17 +7475,17 @@ public abstract class Entity extends TurnOrdered
             }
             // Slave computers can't connect to single-computer company masters.
             else if (eMaster.C3MasterIs(eMaster) && !eMaster.hasC3MM()) {
-                c3Master = NONE;
+                rememberLostC3Master();
             }
             // Has our lance master lost its computer?
             else if (!eMaster.hasC3M()) {
-                c3Master = NONE;
+                rememberLostC3Master();
             }
         } else if (hasC3M() && (c3Master > NONE)) {
             Entity eMaster = game.getEntity(c3Master);
             // Have we lost our C3Master?
             if (eMaster == null) {
-                c3Master = NONE;
+                rememberLostC3Master();
             }
             // If our master is shut down, don't clear this slave's setting.
             else if (eMaster.isShutDown()) {
@@ -7354,20 +7494,20 @@ public abstract class Entity extends TurnOrdered
             // Has our company commander lost his company command computer?
             else if (((eMaster.c3CompanyMasterIndex > LOC_NONE) && !eMaster.hasC3MM()) ||
                   ((eMaster.c3CompanyMasterIndex <= LOC_NONE) && !eMaster.hasC3M())) {
-                c3Master = NONE;
+                rememberLostC3Master();
             }
             // maximum depth of a c3 network is 2 levels.
             else if (eMaster != this) {
                 Entity eCompanyMaster = eMaster.getC3Master();
                 if ((eCompanyMaster != null) && (eCompanyMaster.getC3Master() != eCompanyMaster)) {
-                    c3Master = NONE;
+                    rememberLostC3Master();
                 }
             }
         }
         // If we aren't shut down, and if we don't have a company master
         // computer, but have a C3Master, then we must have lost our network.
         else if (!isShutDown() && !hasC3MM() && (c3Master > NONE)) {
-            c3Master = NONE;
+            rememberLostC3Master();
         }
         if (c3Master == NONE) {
             return null;
@@ -7443,6 +7583,10 @@ public abstract class Entity extends TurnOrdered
         }
         if (hasC3()) {
             c3Master = entityId;
+            if (entityId != NONE) {
+                // A live assignment supersedes any recorded loss
+                c3MasterLostId = NONE;
+            }
         }
         if (hasC3() && (entityId == NONE)) {
             c3NetIdString = "C3" + C3_NETWORK_ID_SEPARATOR + id;
@@ -7487,14 +7631,20 @@ public abstract class Entity extends TurnOrdered
             return false;
         }
 
+        // A unit whose C3 gear is switched off provides and receives no network benefit. The ignoreECM path is
+        // deliberately NOT gated: it is used to record network membership (save files, network wiring), which must
+        // survive deactivation so the previous network is restored when the gear is switched back on.
+        if (!ignoreECM && (EquipmentActivation.isC3SwitchedOff(this) || EquipmentActivation.isC3SwitchedOff(e))) {
+            return false;
+        }
+
         // C3i is easy - if they both have C3i, and their net ID's match,
         // they're on the same network!
         if (hasC3i() && e.hasC3i() && getC3NetId().equals(e.getC3NetId())) {
             if (ignoreECM) {
                 return true;
             }
-            // PLAYTEST3 we don't care about ECM here, the network is still there.
-            if (game.getOptions().booleanOption(OptionsConstants.PLAYTEST_3)) {
+            if (Game.rulesManager.getRulesC3().c3AllowedWithECM()) {
                 return true;
             }
             return !(ComputeECM.isAffectedByECM(e, e.getPosition(), e.getPosition())) &&
@@ -7517,15 +7667,16 @@ public abstract class Entity extends TurnOrdered
         }
 
         // Nova is easy - if they both have Nova, and their net ID's match, they're on the same network! At least I
-        // hope that's how it works.
-        if (hasActiveNovaCEWS() && e.hasActiveNovaCEWS() && getC3NetId().equals(e.getC3NetId())) {
+        // hope that's how it works. Membership is presence-based (hasNovaCEWS): a switched-off Nova stays a network
+        // member for serialization/wiring purposes, while the benefit cut-off is handled by the gate above.
+        if (hasNovaCEWS() && e.hasNovaCEWS() && getC3NetId().equals(e.getC3NetId())) {
             if (ignoreECM) {
                 return true;
             }
             ECMInfo srcInfo = ComputeECM.getECMEffects(e, e.getPosition(), e.getPosition(), true, null);
             ECMInfo dstInfo = ComputeECM.getECMEffects(this, getPosition(), getPosition(), true, null);
-            // PLAYTEST3 ignoring ECM for this check
-            if (game.getOptions().booleanOption(OptionsConstants.PLAYTEST_3)) {
+
+            if (Game.rulesManager.getRulesC3().c3AllowedWithECM()) {
                 return true;
             }
             return !((srcInfo != null) && srcInfo.isNovaECM()) && !((dstInfo != null) && dstInfo.isNovaECM());
@@ -7969,6 +8120,7 @@ public abstract class Entity extends TurnOrdered
         final Set<WeaponAttackAction> targets = new HashSet<>();
         getActiveAMS().stream().filter(ams -> !ams.isAPDS()).forEach(ams -> {
             // make a new list of only incoming attacks in arc
+            // TODO: determine if adjustments for MRM Saturation attacks are necessary.
             final List<WeaponAttackAction> attacksInArc = attacks.stream()
                   .filter(weaponHandler -> (weaponHandler.getWeaponAttackAction() !=
                         null) &&
@@ -7980,12 +8132,12 @@ public abstract class Entity extends TurnOrdered
                               (weaponHandler instanceof CapitalMissileBearingsOnlyHandler) ?
                                     getGame().getTarget(
                                           weaponHandler.getWeaponAttackAction()
-                                          .getOriginalTargetType(),
+                                                .getOriginalTargetType(),
                                           weaponHandler.getWeaponAttackAction()
-                                          .getOriginalTargetId()) :
+                                                .getOriginalTargetId()) :
                                     getGame().getEntity(
                                           weaponHandler.getWeaponAttackAction()
-                                          .getEntityId())))
+                                                .getEntityId())))
                   .map(WeaponHandler::getWeaponAttackAction)
                   .collect(Collectors.toList());
 
@@ -8006,8 +8158,7 @@ public abstract class Entity extends TurnOrdered
                 if (waa != null) {
                     waa.addCounterEquipment(ams);
                 }
-            } else if (gameOptions().booleanOption(OptionsConstants.PLAYTEST_3)) {
-                // PLAYTEST3 AMS shoots twice handling
+            } else if (Game.rulesManager.getRulesEquipment().getAMSMultiShot()) {
                 // Assuming AMS has not been used at all yet, so both shots are available.
                 final WeaponAttackAction waa = Compute.getHighestExpectedDamage(getGame(), attacksInArc, true);
                 if (waa != null) {
@@ -8334,22 +8485,14 @@ public abstract class Entity extends TurnOrdered
         }
         // gyro operational? does not apply if using tracked/quadvee vehicle/lam fighter
         // movement
-        // PLAYTEST2 Gyro destroyed no longer adds +6
         if (isGyroDestroyed() &&
               canFall() &&
               moveType != EntityMovementType.MOVE_VTOL_WALK &&
               moveType != EntityMovementType.MOVE_VTOL_RUN) {
-            if (gameOptions().booleanOption(OptionsConstants.PLAYTEST_2)) {
                 return new PilotingRollData(entityId,
                       TargetRoll.AUTOMATIC_FAIL,
-                      getCrew().getPiloting(),
+                      Game.rulesManager.getRulesPilot().getSeatbeltGyroModifier(getCrew().getPiloting()),
                       "Gyro destroyed");
-            } else {
-                return new PilotingRollData(entityId,
-                      TargetRoll.AUTOMATIC_FAIL,
-                      getCrew().getPiloting() + 6,
-                      "Gyro destroyed");
-            }
         }
 
         // both legs present?
@@ -8357,37 +8500,23 @@ public abstract class Entity extends TurnOrdered
               (((BipedMek) this).countBadLegs() == 2) &&
               (moveType != EntityMovementType.MOVE_VTOL_WALK) &&
               (moveType != EntityMovementType.MOVE_VTOL_RUN)) {
-            if (gameOptions().booleanOption(OptionsConstants.PLAYTEST_2)) {
                 return new PilotingRollData(entityId,
                       TargetRoll.AUTOMATIC_FAIL,
-                      getCrew().getPiloting() + 8,
+                      Game.rulesManager.getRulesPilot().getSeatbeltLegModifier(getCrew().getPiloting(), 2),
                       "Both legs destroyed");
-            } else {
-                return new PilotingRollData(entityId,
-                      TargetRoll.AUTOMATIC_FAIL,
-                      getCrew().getPiloting() + 10,
-                      "Both legs destroyed");
-            }
         } else if (this instanceof QuadMek) {
             if (((QuadMek) this).countBadLegs() >= 3) {
-                if (gameOptions().booleanOption(OptionsConstants.PLAYTEST_2)) {
-                    return new PilotingRollData(entityId,
+                   return new PilotingRollData(entityId,
                           TargetRoll.AUTOMATIC_FAIL,
-                          getCrew().getPiloting() + (((Mek) this).countBadLegs() * 4),
-                          ((Mek) this).countBadLegs() + " legs destroyed");
-                } else {
-                    return new PilotingRollData(entityId,
-                          TargetRoll.AUTOMATIC_FAIL,
-                          getCrew().getPiloting() + (((Mek) this).countBadLegs() * 5),
-                          ((Mek) this).countBadLegs() + " legs destroyed");
-                }
+                         Game.rulesManager.getRulesPilot().getSeatbeltLegModifier(getCrew().getPiloting(),
+                               ((Mek) this).countBadLegs()), "legs destroyed");
             }
         }
         // entity shut down?
         if (isShutDown() && isShutDownThisPhase()) {
             return new PilotingRollData(entityId,
                   TargetRoll.AUTOMATIC_FAIL,
-                  getCrew().getPiloting() + 3,
+                  Game.rulesManager.getRulesPilot().getSeatbeltShutdown(getCrew().getPiloting()),
                   "Reactor shut down");
         } else if (isShutDown()) {
             return new PilotingRollData(entityId,
@@ -8613,26 +8742,13 @@ public abstract class Entity extends TurnOrdered
      * Checks if the entity is attempting to run with damage that would force a PSR. If so, returns the target roll for
      * the piloting skill check.
      */
-    public PilotingRollData checkRunningWithDamage(EntityMovementType overallMoveType) {
+    public PilotingRollData checkRunningWithDamage(EntityMovementType overallMoveType, int distance) {
         PilotingRollData roll = getBasePilotingRoll(overallMoveType);
 
         int gyroDamage = getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_GYRO, Mek.LOC_CENTER_TORSO);
-        if (getGyroType() == Mek.GYRO_HEAVY_DUTY) {
-            // PLAYTEST3 No rolls for running with HD Gyro
-            if (gameOptions().booleanOption(OptionsConstants.PLAYTEST_3)) {
-                gyroDamage = 0;
-            } else {
-                gyroDamage--; // HD gyro ignores 1st damage
-            }
-        }
-        if (((overallMoveType == EntityMovementType.MOVE_RUN) || (overallMoveType == EntityMovementType.MOVE_SPRINT)) &&
-              canFall() &&
-              ((gyroDamage > 0) || hasHipCrit())) {
-            // append the reason modifier
-            roll.append(new PilotingRollData(getId(), 0, "running with damaged hip actuator or gyro"));
-        } else {
-            roll.addModifier(TargetRoll.CHECK_FALSE, "Check false: Entity is not attempting to run with damage");
-        }
+
+        Game.rulesManager.getRulesPSR().checkRunningWithDamage(this, roll, gyroDamage, overallMoveType, distance);
+
         addPilotingModifierForTerrain(roll);
         return roll;
     }
@@ -8776,6 +8892,23 @@ public abstract class Entity extends TurnOrdered
         return roll;
     }
 
+    public boolean hasBadLegs() {
+        int badLegs = 0;
+        int legLocations = 0;
+        for (int loc = 0; loc < locations(); loc++) {
+            if (locationIsLeg(loc) ) {
+                if (isLocationBad(loc)) {
+                    badLegs++;
+                    }
+                legLocations++;
+            }
+        }
+        if (legLocations == 4) {
+            return (badLegs >= 3) ? true : false;
+        }
+        return (badLegs >= 1) ? true : false;
+    }
+
     /**
      * Checks if the entity is landing (from a jump) with damage that would force a PSR. If so, returns the target roll
      * for the piloting skill check.
@@ -8784,17 +8917,25 @@ public abstract class Entity extends TurnOrdered
         PilotingRollData roll = getBasePilotingRoll(overallMoveType);
 
         int gyroHits = getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.SYSTEM_GYRO, Mek.LOC_CENTER_TORSO);
-        // Heavy-duty gyro does not force PSR until second hit
-        if (getGyroType() == Mek.GYRO_HEAVY_DUTY || getGyroType() == Mek.GYRO_SUPERHEAVY) {
+        // Compensate for values in critical damage if needed
+        int gyroModifier = Game.rulesManager.getRulesPSR().getGyroJumpModifier(gyroHits, getGyroType());
+
+        // Heavy-duty gyro does not force PSR until second hit (Only under Total Warfare)
+        if ((getGyroType() == Mek.GYRO_HEAVY_DUTY || getGyroType() == Mek.GYRO_SUPERHEAVY) && Game.rulesManager instanceof TWRulesManager) {
             gyroHits--;
         }
-        if (gyroHits > 0 || hasLegActuatorCrit()) {
+
+        if (gyroHits > 0 || hasLegActuatorCrit() || Game.rulesManager.getRulesUnits().hasBadLegs(this)) {
             // append the reason modifier
-            roll.append(new PilotingRollData(getId(), 0, "landing with damaged leg actuator or gyro"));
+            if (getGyroType() == Mek.GYRO_HEAVY_DUTY || getGyroType() == Mek.GYRO_SUPERHEAVY) {
+                roll.append(new PilotingRollData(getId(), gyroModifier, "landing with damaged leg or heavy-duty gyro"));
+            } else {
+                roll.append(new PilotingRollData(getId(), 0, "landing with damaged leg or gyro"));
+            }
             addPilotingModifierForTerrain(roll);
         } else {
             roll.addModifier(TargetRoll.CHECK_FALSE,
-                  "Entity does not have gyro or leg actuator damage -- checking for purposes of determining PSR " +
+                  "Entity does not have gyro or leg damage -- checking for purposes of determining PSR " +
                         "after jump.");
         }
         return roll;
@@ -8924,6 +9065,10 @@ public abstract class Entity extends TurnOrdered
 
         if ((null != prevStep) && prevStep.isHasJustStood()) {
             return new PilotingRollData(id, TargetRoll.CHECK_FALSE, "units don't skid from getting up");
+        }
+
+        if (!Game.rulesManager.getRulesMovement().skidEnabled()) {
+            return new PilotingRollData(id, TargetRoll.CHECK_FALSE, "skidding not enabled");
         }
 
         PilotingRollData roll = getBasePilotingRoll(overallMoveType);
@@ -9080,14 +9225,9 @@ public abstract class Entity extends TurnOrdered
         } else {
             mod = 1;
         }
-        // PLAYTEST2 water PSR changes
-        if (gameOptions().booleanOption(OptionsConstants.PLAYTEST_2)) {
-            if (waterLevel >= 1 && overallMoveType == EntityMovementType.MOVE_RUN) {
-                roll.append(new PilotingRollData(getId(), 0, "entering Depth " + waterLevel + " Water"));
-            } else {
-                roll.addModifier(TargetRoll.CHECK_FALSE, "No need for roll");
-            }
-            return roll;
+
+        if (waterLevel >=1 && overallMoveType == EntityMovementType.MOVE_RUN && !Game.rulesManager.getRulesMovement().cannotRunInWater(movementMode, false)) {
+            roll.append(new PilotingRollData(getId(), 0, "entering Depth " + waterLevel + " Water"));
         }
 
         if ((waterLevel > 1) &&
@@ -9096,9 +9236,12 @@ public abstract class Entity extends TurnOrdered
             roll.append(new PilotingRollData(getId(), -1, "Frogman"));
         }
         if (waterLevel > 0) {
-            // append the reason modifier
-            roll.append(new PilotingRollData(getId(), mod, "entering Depth " + waterLevel + " Water"));
-            adjustDifficultTerrainPSRModifier(roll);
+            if(!Game.rulesManager.getRulesPSR().psrForWaterEntry(overallMoveType)) {
+                roll.addModifier(TargetRoll.CHECK_FALSE, "No roll required for walk");
+            } else {
+                roll.append(new PilotingRollData(getId(), mod, "entering Depth " + waterLevel + " Water"));
+                adjustDifficultTerrainPSRModifier(roll);
+            }
         } else {
             roll.addModifier(TargetRoll.CHECK_FALSE, "Check false: No water here.");
         }
@@ -10846,9 +10989,31 @@ public abstract class Entity extends TurnOrdered
 
     /**
      * Returns true if the entity should be deployed
+     * <p>
+     * A trailer that is part of a train does not deploy on its own. It is placed with the rest of the train when its
+     * tractor deploys, in the same way a carried unit is placed with its transport. An unattached trailer still deploys
+     * normally.
+     * </p>
      */
     public boolean shouldDeploy(int round) {
-        return !isDeployed() && (getDeployRound() <= round) && !isOffBoard();
+        return !isDeployed() && (getDeployRound() <= round) && !isOffBoard() && !deploysWithTractor();
+    }
+
+    /**
+     * Whether this unit is placed by the tractor towing it rather than deploying on its own.
+     * <p>
+     * Only {@code true} when that tractor is itself deploying onto the board. A tractor that starts off board never
+     * takes a deployment turn, so its trailers have to deploy themselves or they would never reach the game at all.
+     * </p>
+     *
+     * @return {@code true} when a tractor will place this unit during its own deployment
+     */
+    private boolean deploysWithTractor() {
+        if ((getTractor() == Entity.NONE) || (game == null)) {
+            return false;
+        }
+        Entity tractor = game.getEntity(getTractor());
+        return (tractor != null) && !tractor.isOffBoard();
     }
 
     /**
@@ -10883,10 +11048,10 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Returns true when this unit can flee from its current position in its current state. 
-     * This requires the unit to have mobility and be in control as well as the position being eligible for fleeing.
-     * When no special flee area is set by a scenario, the latter will typically be true when the position is at the edge of its board.
-     * A null position as well as offboard units are considered to be eligible for fleeing.
+     * Returns true when this unit can flee from its current position in its current state. This requires the unit to
+     * have mobility and be in control as well as the position being eligible for fleeing. When no special flee area is
+     * set by a scenario, the latter will typically be true when the position is at the edge of its board. A null
+     * position as well as offboard units are considered to be eligible for fleeing.
      *
      * @return True when the unit can flee from the given position, given its current status
      */
@@ -10896,10 +11061,10 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Returns true when this unit can flee from the given position in its current state. 
-     * This requires the unit to have mobility and be in control as well as the position being eligible for fleeing.
-     * When no special flee area is set by a scenario, the latter will typically be true when the position is at the edge of its board.
-     * A null position as well as offboard units are considered to be eligible for fleeing.
+     * Returns true when this unit can flee from the given position in its current state. This requires the unit to have
+     * mobility and be in control as well as the position being eligible for fleeing. When no special flee area is set
+     * by a scenario, the latter will typically be true when the position is at the edge of its board. A null position
+     * as well as offboard units are considered to be eligible for fleeing.
      *
      * @return True when the unit can flee from the given position, given its current status
      */
@@ -10908,14 +11073,14 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Returns true when this unit can flee in its current state.
-     * This requires the unit to have mobility and be in control
+     * Returns true when this unit can flee in its current state. This requires the unit to have mobility and be in
+     * control
      *
      * @return True when the unit can flee given its status
      */
     public final boolean canFleeInState() {
         return (((getWalkMP() > 0) || (this instanceof Infantry)) &&
-              !isProne()  &&
+              !isProne() &&
               !isStuck() &&
               !isShutDown() &&
               !getCrew().isUnconscious() &&
@@ -10923,10 +11088,9 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Returns true when this unit can flee from the given position. 
-     * This requires the position be eligible for fleeing. 
-     * When no special flee area is set by a scenario, the latter will typically be true when the position is at the edge of its board.
-     * A null position as well as offboard units are considered to be eligible for fleeing.
+     * Returns true when this unit can flee from the given position. This requires the position be eligible for fleeing.
+     * When no special flee area is set by a scenario, the latter will typically be true when the position is at the
+     * edge of its board. A null position as well as offboard units are considered to be eligible for fleeing.
      *
      * @return True when the unit can flee from the given position
      */
@@ -11241,16 +11405,15 @@ public abstract class Entity extends TurnOrdered
         if (!phase.isPhysical() && !phase.isFiring() && !phase.isOffboard()) {
             return false;
         }
-        // if you're charging or finding a club, it's already declared
-        // PLAYTEST3 unjamming RAC no longer prevents weapon attacks
-        if ((isUnjammingRAC() && !gameOptions().booleanOption(OptionsConstants.PLAYTEST_3))
-              || isCharging()
-              || isMakingDfa()
-              || isRamming()
-              || isFindingClub()
-              || isOffBoard()) {
+
+        if (!Game.rulesManager.getRulesGame().eligibleForPhase(this, phase)) {
             return false;
         }
+
+        if (isCharging() || isMakingDfa() || isRamming() || isOffBoard()) {
+            return false;
+        }
+
         // must be active
         if (!isActive()) {
             return false;
@@ -11270,8 +11433,7 @@ public abstract class Entity extends TurnOrdered
         }
 
         // if you're charging, no shooting
-        // PLAYTEST3 unjamming RAC you can still shoot
-        if ((isUnjammingRAC() && !gameOptions().booleanOption(OptionsConstants.PLAYTEST_3))
+        if ((isUnjammingRAC() && Game.rulesManager.getRulesWeapons().getRACUnjamRestriction())
               || isCharging()
               || isMakingDfa()
               || isRamming()) {
@@ -11343,10 +11505,10 @@ public abstract class Entity extends TurnOrdered
         }
 
         // if you're charging, no shooting
-        // PLAYTEST3 Unjamming RAC no longer prevents this
-        if ((isUnjammingRAC() && !gameOptions().booleanOption(OptionsConstants.PLAYTEST_3))
-              || isCharging()
-              || isMakingDfa()) {
+        if (!Game.rulesManager.getRulesGame().eligibleForPhase(this, GamePhase.OFFBOARD)) {
+            return false;
+        }
+        if (isCharging() || isMakingDfa()) {
             return false;
         }
 
@@ -11400,19 +11562,41 @@ public abstract class Entity extends TurnOrdered
             return false;
         }
 
-        // if you're charging or finding a club, it's already declared
-        // PLAYTEST3 unjamming no longer prevents this
-        if ((isUnjammingRAC() && !gameOptions().booleanOption(OptionsConstants.PLAYTEST_3)) ||
-              isCharging() ||
+        if (isCharging() ||
               isMakingDfa() ||
               isRamming() ||
-              isFindingClub() ||
               isOffBoard() ||
               isAssaultDropInProgress() ||
               isDropping() ||
               isBracing()) {
+            if (isCharging() && Game.rulesManager.getRulesPhysical().canChargeCancel()
+                && getDisplacementAttack() instanceof ChargeAttackAction) {
+                ChargeAttackAction chargeAttack = (ChargeAttackAction) getDisplacementAttack();
+                if (!(chargeAttack.getTarget(game) instanceof Entity target)) {
+                    return false;
+                }
+                if (target.isDestroyed() || target.isProne()) {
+                    Enumeration<AttackAction> gameDisplacementAttacks = game.getDisplacementAttacks();
+                    while (gameDisplacementAttacks != null && gameDisplacementAttacks.hasMoreElements()) {
+                        AttackAction attackAction = gameDisplacementAttacks.nextElement();
+                        if (attackAction.equals(chargeAttack)) {
+                            game.removeDisplacementAttack(chargeAttack);
+                            break;
+                        }
+                    }
+                    displacementAttack = null;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        // if you're finding a club or unjamming a RAC, it's already declared
+        if (!Game.rulesManager.getRulesGame().eligibleForPhase(this, GamePhase.PHYSICAL)) {
             return false;
         }
+
 
         // check game options
         if (gameOptions().booleanOption(OptionsConstants.ALLOWED_NO_CLAN_PHYSICAL) &&
@@ -11629,8 +11813,8 @@ public abstract class Entity extends TurnOrdered
     /**
      * Returns {@code true} if this unit's pre-end declaration is made per unit (it needs its own turn), as opposed to
      * the player-wide declarations (Nova networks, Variable Range Targeting, crew abandonment, minesweeper) that a
-     * player makes once for all their units through a single dialog. Used to collapse the player-wide turns to one
-     * per player while keeping the per-unit turns.
+     * player makes once for all their units through a single dialog. Used to collapse the player-wide turns to one per
+     * player while keeping the per-unit turns.
      */
     public boolean hasEntityScopedPreEndDeclaration() {
         // Infantry-vs-infantry combat and Bridge-Layer (AVLB) deployment are both declared per unit (TM p.242 / TW).
@@ -12542,22 +12726,15 @@ public abstract class Entity extends TurnOrdered
      *       context or invalid value
      */
     protected String getNeuralInterfaceMode() {
-        if (game == null) {
-            return OptionsConstants.NEURAL_INTERFACE_MODE_OFF;
-        }
-        IOption option = gameOptions().getOption(OptionsConstants.ADVANCED_NEURAL_INTERFACE_MODE);
-        String mode = (option == null) ? null : option.stringValue();
-        if ((mode == null) || mode.isBlank()) {
-            return OptionsConstants.NEURAL_INTERFACE_MODE_OFF;
-        }
-        mode = mode.trim();
-        if (OptionsConstants.NEURAL_INTERFACE_MODE_OFF.equals(mode)
-              || OptionsConstants.NEURAL_INTERFACE_MODE_PILOT_ONLY.equals(mode)
-              || OptionsConstants.NEURAL_INTERFACE_MODE_FULL_TRACKING.equals(mode)) {
-            return mode;
-        }
-        LOGGER.warn("Unknown neural interface mode '{}'; defaulting to Off.", mode);
-        return OptionsConstants.NEURAL_INTERFACE_MODE_OFF;
+        return neuralInterfaceMode().optionValue();
+    }
+
+    /**
+     * @return the neural interface setting this unit's game is playing under, or
+     *       {@link NeuralInterfaceMode#OFF} when the unit is not in a game
+     */
+    protected NeuralInterfaceMode neuralInterfaceMode() {
+        return (game == null) ? NeuralInterfaceMode.OFF : NeuralInterfaceMode.from(gameOptions());
     }
 
     /**
@@ -12566,7 +12743,7 @@ public abstract class Entity extends TurnOrdered
      * @return true if neural interface mode is not Off
      */
     protected boolean isNeuralInterfaceEnabled() {
-        return !OptionsConstants.NEURAL_INTERFACE_MODE_OFF.equals(getNeuralInterfaceMode());
+        return neuralInterfaceMode().isOn();
     }
 
     /**
@@ -12575,7 +12752,7 @@ public abstract class Entity extends TurnOrdered
      * @return true if neural interface mode is Full Tracking
      */
     protected boolean isNeuralInterfaceFullTracking() {
-        return OptionsConstants.NEURAL_INTERFACE_MODE_FULL_TRACKING.equals(getNeuralInterfaceMode());
+        return neuralInterfaceMode().requiresInterfaceHardware();
     }
 
     /**
@@ -12592,43 +12769,36 @@ public abstract class Entity extends TurnOrdered
      * @return true if the neural interface is considered active
      */
     private boolean isNeuralInterfaceActive(boolean hasImplant, boolean hasHardware) {
-        String mode = getNeuralInterfaceMode();
-        if (OptionsConstants.NEURAL_INTERFACE_MODE_OFF.equals(mode)) {
-            return false;
-        }
-        if (!hasImplant) {
-            return false;
-        }
-        // Pilot Abilities Only: implant alone provides benefits
-        if (OptionsConstants.NEURAL_INTERFACE_MODE_PILOT_ONLY.equals(mode)) {
-            return true;
-        }
-        // Full Tracking: require the interface equipment
-        return hasHardware;
+        return neuralInterfaceMode().grantsBenefit(hasImplant, hasHardware);
     }
 
     /**
      * Returns whether this unit has an active Enhanced Imaging (EI) cockpit system. The EI implant is the primary
      * requirement (same pattern as DNI via {@link #isNeuralInterfaceActive}). When tracking hardware is disabled
      * (default), the implant alone provides EI benefits. When tracking is enabled, the unit must also have EI cockpit
-     * equipment that is not shut down.
+     * equipment.
      *
-     * @return true if the unit has an active EI cockpit system
+     * <p>A voluntarily shut down EI Interface suppresses the system in every neural interface mode. Per IO p.69 a
+     * shut down interface "will deactivate the system's benefits, but will also protect the pilot from the negative
+     * effects of EI use in combat", so this check cannot be folded into the hardware requirement - the
+     * {@code Pilot Abilities Only} mode never evaluates that argument.</p>
+     *
+     * @return {@code true} if the unit has an active EI cockpit system
      */
     public boolean hasActiveEiCockpit() {
-        return isNeuralInterfaceActive(
-              hasAbility(OptionsConstants.MD_EI_IMPLANT),
-              hasEiCockpit() && !isEiShutdown()
-        );
+        if (hasEiCockpit() && isEiShutdown()) {
+            return false;
+        }
+        return isNeuralInterfaceActive(hasAbility(OptionsConstants.MD_EI_IMPLANT), hasEiCockpit());
     }
 
     /**
      * Returns whether the EI Interface is currently shut down (in "Off" mode).
      */
     public boolean isEiShutdown() {
-        for (MiscMounted m : getMisc()) {
-            if (m.getType().hasFlag(MiscType.F_EI_INTERFACE)) {
-                return m.curMode().getName().equals("Off");
+        for (MiscMounted eiInterface : getMisc()) {
+            if (eiInterface.getType().hasFlag(MiscType.F_EI_INTERFACE)) {
+                return eiInterface.curMode().getName().equals(Mounted.MODE_OFF);
             }
         }
         return false;
@@ -12644,10 +12814,9 @@ public abstract class Entity extends TurnOrdered
         if (!canShutdownEi()) {
             return;
         }
-        for (MiscMounted m : getMisc()) {
-            if (m.getType().hasFlag(MiscType.F_EI_INTERFACE)) {
-                int targetMode = shutdown ? 0 : 1; // 0 = "Off", 1 = "On"
-                m.setMode(targetMode);
+        for (MiscMounted eiInterface : getMisc()) {
+            if (eiInterface.getType().hasFlag(MiscType.F_EI_INTERFACE)) {
+                eiInterface.setMode(shutdown ? Mounted.MODE_OFF : MiscType.MODE_EI_ON);
                 break;
             }
         }
@@ -13091,8 +13260,8 @@ public abstract class Entity extends TurnOrdered
 
     /**
      * Returns whether this unit's crew could leave it now: eject or abandon, the way the server's abandonEntity
-     * resolves it. False here; the unit types whose crews can leave override it, each with its own conditions on
-     * top of the shared {@link #crewCanLeave()}.
+     * resolves it. False here; the unit types whose crews can leave override it, each with its own conditions on top of
+     * the shared {@link #crewCanLeave()}.
      */
     public boolean canEjectCrew() {
         return false;
@@ -13797,6 +13966,7 @@ public abstract class Entity extends TurnOrdered
                 String[] stringArray = {};
                 modes.add("Short");
                 modes.add("Medium");
+                modes.add(Mounted.MODE_OFF);
                 misc.getType().setModes(modes.toArray(stringArray));
                 misc.getType().setInstantModeSwitch(false);
             }
@@ -13804,7 +13974,7 @@ public abstract class Entity extends TurnOrdered
             // Nova CEWS has built-in "ECM"/"Off" modes - don't override them with dynamic modes
             if (misc.getType().hasFlag(MiscType.F_ECM) && !misc.getType().hasFlag(MiscType.F_NOVA)) {
                 ArrayList<String> modes = new ArrayList<>();
-                modes.add("ECM");
+                modes.add(MiscType.MODE_ECM);
                 String[] stringArray = {};
                 if (gameOpts.booleanOption(OptionsConstants.ADVANCED_TAC_OPS_ECCM)) {
                     modes.add("ECCM");
@@ -13829,6 +13999,11 @@ public abstract class Entity extends TurnOrdered
                         modes.add("Ghost Targets");
                     }
                 }
+
+                // ECM suites can be deactivated (activation/deactivation rules). These types are built
+                // with setInstantModeSwitch(false), so every mode switch here -- deactivation included --
+                // is declared now and takes effect in the End Phase. Nothing registers an end-turn mode.
+                modes.add(Mounted.MODE_OFF);
 
                 misc.getType().setModes(modes.toArray(stringArray));
             }
@@ -14410,10 +14585,10 @@ public abstract class Entity extends TurnOrdered
     }
 
     /**
-     * Records Improved Magnetic Pulse (iATM IMP) missile hits on this unit (IO IMP rules). The hit
-     * count drives the to-hit, movement and hostile-ECM effects (see {@link #getImpToHitModifier()},
-     * {@link #getImpMpReduction()}). Only fusion-powered units also take outside heat, at +1 per 3
-     * warheads that hit (rounded down, with the remainder carried across the turn's salvos).
+     * Records Improved Magnetic Pulse (iATM IMP) missile hits on this unit (IO IMP rules). The hit count drives the
+     * to-hit, movement and hostile-ECM effects (see {@link #getImpToHitModifier()}, {@link #getImpMpReduction()}). Only
+     * fusion-powered units also take outside heat, at +1 per 3 warheads that hit (rounded down, with the remainder
+     * carried across the turn's salvos).
      *
      * @param missiles number of IMP warheads that hit this unit
      */
@@ -15240,61 +15415,46 @@ public abstract class Entity extends TurnOrdered
         // extra from c3 networks. a valid network requires at least 2 members some hackery and magic numbers here.
         // could be better also, each 'has' loops through all equipment. inefficient to do it 3 times Nova CEWS is
         // quirky and handled apart from the other C3
-        int extraBV = 0;
+        // This is updated as per Core Rules p.220
+        int returnBV = 0;
         if (game != null) {
-            int totalForceBV = 0;
             double multiplier = 0.05;
-            // PLAYTEST3 C3 BV changes. each unit is +30% BV, +35% for boosted
-            boolean playtestThree = gameOptions().booleanOption(OptionsConstants.PLAYTEST_3);
+            double c3BoostedMultiplier = 0;
 
-            // C3 network bonus requires at least 2 members. Check conditions:
-            // - C3MM: has at least one C3M connected
-            // - C3M: has C3S slaves connected OR is connected to a C3MM master
-            // - C3S: has a master (C3M or C3MM) connected
-            // - C3i/Naval C3: has at least one other network member
-            if ((hasC3MM() && (calculateFreeC3MNodes() < 2)) ||
-                  (hasC3M() && ((calculateFreeC3Nodes() < 3) || (getC3Master() != null))) ||
-                  (hasC3S() && (c3Master > NONE)) ||
-                  ((hasC3i() || hasNavalC3()) && (calculateFreeC3Nodes() < 5))) {
-                totalForceBV += baseBV;
-                // Ignore all other network members for playtest3
-                if (!playtestThree) {
-                    for (Entity entity : game.getC3NetworkMembers(this)) {
-                        if (!equals(entity) && onSameC3NetworkAs(entity)) {
-                            totalForceBV += entity.calculateBattleValue(true, true);
-                        }
-                    }
-                }
+            // C3 network bonus requires at least 2 members, which the numberOfC3Members checks below enforce.
+            // Membership is checked directly rather than through free-node heuristics - those broke for
+            // consolidated multi-master company nodes (CR p.199 Configurations 3-4), whose free counts start
+            // below the old hardcoded thresholds.
+            if (hasC3() || hasC3i() || hasNavalC3()) {
+
+                Vector<Entity> c3Members = game.getC3NetworkMembers(this);
+                int numberOfC3Members = c3Members.size();
+
                 if (hasBoostedC3()) {
-                    multiplier = 0.07;
+                    // Only set this if they have C3 Boosted
+                    c3BoostedMultiplier = 0.05;
+                }
+                if (numberOfC3Members > 1 && numberOfC3Members <=8) {
+                    returnBV = (int) Math.round(baseBV * ((multiplier * numberOfC3Members) + c3BoostedMultiplier));
+                } else if (numberOfC3Members > 8) {
+                    returnBV = (int) Math.round(baseBV * ((multiplier * 8) + c3BoostedMultiplier));
                 }
             } else if (hasNovaCEWS()) { //Nova CEWS applies 5% to every mek with Nova on the team {
+                int novaMembers = 1;
                 for (Entity entity : game.getEntitiesVector()) {
-                    if (!equals(entity) && entity.hasNovaCEWS() && !(entity.owner.isEnemyOf(this.owner))) {
-                        totalForceBV += entity.calculateBattleValue(true, true);
+                    if (!entity.equals(this) && entity.hasNovaCEWS() && !(entity.owner.isEnemyOf(this.owner))) {
+                        novaMembers++;
                     }
                 }
-                if (totalForceBV > 0) { //But only if there's at least one other mek with Nova CEWS
-                    totalForceBV += baseBV;
+                if (novaMembers > 1 && novaMembers <=7) {
+                    returnBV = (int) Math.round(baseBV * (multiplier * novaMembers));
+                } else if (novaMembers > 7) {
+                    // IO: Alternate Eras p.183: Nova CEWS BV bonus capped at 35% of unit's base BV
+                    returnBV = (int) Math.round(baseBV * (multiplier * 7));
                 }
             }
-            // PLAYTEST3 set the modifier. Since it is only a single unit, we are good.
-            if (playtestThree && !hasNovaCEWS()) {
-                if (hasBoostedC3()) {
-                    multiplier = 0.35;
-                } else {
-                    multiplier = 0.3;
-                }
-            }
-            double rawBonus = totalForceBV * multiplier;
-            // IO: Alternate Eras p.183: Nova CEWS BV bonus capped at 35% of unit's base BV
-            if (hasNovaCEWS()) {
-                double maxBonus = baseBV * 0.35;
-                rawBonus = Math.min(rawBonus, maxBonus);
-            }
-            extraBV += (int) Math.round(rawBonus);
         }
-        return extraBV;
+        return returnBV;
     }
 
     public boolean hasUnloadedUnitsFromBays() {
@@ -15508,12 +15668,14 @@ public abstract class Entity extends TurnOrdered
 
     /** @return Target number taking into account game options */
     private int getMASCorSuperchargerTarget(int nLevel) {
-        if ((game != null) && gameOptions().booleanOption(OptionsConstants.ADVANCED_ALTERNATE_MASC_ENHANCED)) {
+        if ((game != null) && gameOptions().booleanOption(OptionsConstants.ADVANCED_ALTERNATE_MASC_ENHANCED)
+        && Game.rulesManager instanceof TWRulesManager) {
             return ALTERNATE_MASC_FAILURE_ENHANCED[nLevel];
-        } else if (game != null && gameOptions().booleanOption(OptionsConstants.ADVANCED_ALTERNATE_MASC)) {
+        } else if (game != null && gameOptions().booleanOption(OptionsConstants.ADVANCED_ALTERNATE_MASC)
+              && Game.rulesManager instanceof TWRulesManager) {
             return ALTERNATE_MASC_FAILURE[nLevel];
         } else {
-            return MASC_FAILURE[nLevel];
+            return Game.rulesManager.getRulesEquipment().getMascFailure(nLevel);
         }
     }
 
@@ -15620,40 +15782,11 @@ public abstract class Entity extends TurnOrdered
                 r.choose(false);
                 vDesc.addElement(r);
 
-                if (isSupercharger) {
+                int hits = Game.rulesManager.getRulesEquipment().getMascSuperChargerFailureHits(getId(), vDesc,
+                      isSupercharger);
+
+                if (isSupercharger && hits > 0) {
                     // do the damage - engine critical slots
-                    int hits = 0;
-                    Roll diceRoll2 = Compute.rollD6(2);
-                    r = new Report(6310);
-                    r.subject = getId();
-                    r.add(diceRoll2);
-                    r.newlines = 0;
-                    vDesc.addElement(r);
-                    if (diceRoll2.getIntValue() <= 7) {
-                        // no effect
-                        r = new Report(6005);
-                        r.subject = getId();
-                        r.newlines = 0;
-                        vDesc.addElement(r);
-                    } else if ((diceRoll2.getIntValue() == 8) || (diceRoll2.getIntValue() == 9)) {
-                        hits = 1;
-                        r = new Report(6315);
-                        r.subject = getId();
-                        r.newlines = 0;
-                        vDesc.addElement(r);
-                    } else if ((diceRoll2.getIntValue() == 10) || (diceRoll2.getIntValue() == 11)) {
-                        hits = 2;
-                        r = new Report(6320);
-                        r.subject = getId();
-                        r.newlines = 0;
-                        vDesc.addElement(r);
-                    } else if (diceRoll2.getIntValue() == 12) {
-                        hits = 3;
-                        r = new Report(6325);
-                        r.subject = getId();
-                        r.newlines = 0;
-                        vDesc.addElement(r);
-                    }
                     if (this instanceof Mek) {
                         vCriticalSlots.put(Mek.LOC_CENTER_TORSO, new LinkedList<>());
                         for (int i = 0; (i < 12) && (hits > 0); i++) {
@@ -15711,19 +15844,8 @@ public abstract class Entity extends TurnOrdered
                         }
                     }
 
-                } else {
-                    // do the damage. random critical slot on each leg, but MASC is not destroyed
-                    for (int loc = 0; loc < locations(); loc++) {
-                        if (locationIsLeg(loc) && (getHittableCriticalSlots(loc) > 0)) {
-                            CriticalSlot slot;
-                            do {
-                                int slotIndex = Compute.randomInt(getNumberOfCriticalSlots(loc));
-                                slot = getCritical(loc, slotIndex);
-                            } while ((slot == null) || !slot.isHittable());
-                            vCriticalSlots.put(loc, new LinkedList<>());
-                            vCriticalSlots.get(loc).add(slot);
-                        }
-                    }
+                } else if (!isSupercharger) {
+                    Game.rulesManager.getRulesEquipment().doMascFailureCrits(this, vCriticalSlots, hits);
                 }
                 // failed a PSR, check for stalling
                 doCheckEngineStallRoll(vDesc);
@@ -17196,48 +17318,74 @@ public abstract class Entity extends TurnOrdered
         // If none of the above happen, assume that we can't tow the trailer...
         boolean result = false;
 
-        // First, set up a list of all the entities in this train
+        // First, set up a list of all the entities in this train. A towed id can fail to resolve when the unit has
+        // been destroyed and removed, so skip those rather than carrying nulls through the checks below.
         ArrayList<Entity> thisTrain = new ArrayList<>();
         thisTrain.add(this);
-        for (int id : getAllTowedUnits()) {
-            Entity tr = game.getEntity(id);
-            thisTrain.add(tr);
+        for (int towedId : getAllTowedUnits()) {
+            Entity towedUnit = game.getEntity(towedId);
+            if (towedUnit != null) {
+                thisTrain.add(towedUnit);
+            }
+        }
+
+        // The towing limit belongs to the powered tractor at the head of the train, not to whichever unit the new
+        // trailer is being hitched to: "Tractors may pull one or more Trailers whose combined weight is less than or
+        // equal to the Tractor's own weight" (TM, Tractors). When a trailer is the attach point, its own tonnage is
+        // irrelevant - what matters is what the tractor pulling the whole train can handle.
+        Entity poweredTractor = this;
+        if (getTractor() != Entity.NONE) {
+            Entity trainTractor = game.getEntity(getTractor());
+            if (trainTractor != null) {
+                poweredTractor = trainTractor;
+            }
         }
 
         // Add up the weight of all carried trailers. A tractor can tow a total tonnage equal to its own.
-        double tractorWeight = getWeight();
+        double tractorWeight = poweredTractor.getWeight();
         double trailerWeight = 0;
         // Add up what the tractor's already towing
-        for (int id : getAllTowedUnits()) {
-            Entity tr = game.getEntity(id);
+        for (int towedId : poweredTractor.getAllTowedUnits()) {
+            Entity towedUnit = game.getEntity(towedId);
 
-            if (tr == null) {
+            if (towedUnit == null) {
                 continue;
             }
 
-            trailerWeight += tr.getWeight();
+            trailerWeight += towedUnit.getWeight();
         }
-        if (trailerWeight + trailer.getWeight() > tractorWeight) {
+        if ((trailerWeight + trailer.getWeight()) > tractorWeight) {
             return false;
         }
 
-        // Next, look for an empty hitch somewhere in the train
-        boolean hitchFound = false;
-        for (Entity e : thisTrain) {
-            // Quit looking if we've already found a valid hitch
-            if (hitchFound) {
+        // Look for an empty hitch on the unit that will actually take the trailer. towUnit always appends at the
+        // tail, so a free hitch anywhere else in the train is not one this trailer could use, and reporting it as
+        // usable would let a tow be offered that then cannot be made.
+        Entity attachPoint = findTrainTail(thisTrain);
+        for (Transporter transporter : attachPoint.getTransports()) {
+            if (transporter.canTow(trailer)) {
+                result = true;
                 break;
-            }
-            for (Transporter t : e.getTransports()) {
-                if (t.canTow(trailer)) {
-                    result = true;
-                    hitchFound = true;
-                    // stop looking
-                    break;
-                }
             }
         }
         return result;
+    }
+
+    /**
+     * The unit at the back of a train, which is where a new trailer is hitched.
+     *
+     * @param trainMembers the tractor followed by the units it tows
+     *
+     * @return the member with nothing behind it, or the first member when the train is not linked up
+     */
+    private static Entity findTrainTail(List<Entity> trainMembers) {
+        Entity tail = trainMembers.get(0);
+        for (Entity member : trainMembers) {
+            if ((member != null) && (member.getTowing() == Entity.NONE)) {
+                tail = member;
+            }
+        }
+        return tail;
     }
 
     /**
@@ -17323,14 +17471,28 @@ public abstract class Entity extends TurnOrdered
             return;
         }
 
+        if (id == getId()) {
+            LOGGER.warn("[Train] {} cannot tow itself", getDisplayName());
+            return;
+        }
+
+        // A trailer that is somehow still listed as part of this train must not be hitched a second time: the
+        // loop below would then record it as a unit trailing itself, and disconnecting it later walks a list it
+        // is clearing as it goes.
+        if (getAllTowedUnits().contains(id)) {
+            LOGGER.warn("[Train] {} already lists {} as part of its train; the trailer was not attached again",
+                  getDisplayName(), towed.getDisplayName());
+            return;
+        }
+
         // Add this trailer to the connected list for all trailers already in this train
-        List<Integer> otherTrailerIds = getAllTowedUnits();
+        List<Integer> otherTrailerIds = new ArrayList<>(getAllTowedUnits());
         List<Entity> otherTrailers = new ArrayList<>();
 
-        for (int tr : otherTrailerIds) {
-            Entity trailer = game.getEntity(tr);
+        for (int otherTrailerId : otherTrailerIds) {
+            Entity trailer = game.getEntity(otherTrailerId);
 
-            if (trailer == null) {
+            if ((trailer == null) || (trailer == towed) || (trailer == this)) {
                 continue;
             }
 
@@ -17355,13 +17517,31 @@ public abstract class Entity extends TurnOrdered
             }
         }
 
+        // Use the first hitch that can actually take the trailer, and only that one. Loading every hitch registered
+        // the same trailer twice on a unit with both a front and a rear hitch, and calling load() unguarded would
+        // throw IllegalArgumentException on an occupied one.
+        boolean hitched = false;
         if (towingEnt != null) {
             for (Transporter transporter : towingEnt.getTransports()) {
-                if (transporter instanceof TankTrailerHitch hitch) {
+                if ((transporter instanceof TankTrailerHitch hitch) && hitch.canTow(towed)) {
                     hitch.load(towed);
                     towingEnt.setTowing(id);
                     towed.setTowedBy(towingEnt.getId());
+                    hitched = true;
+                    break;
                 }
+            }
+        }
+
+        if (!hitched) {
+            // Nothing at the back of the train can take it. Undo the membership rather than leaving a unit that
+            // counts as part of the train but has no hitch holding it.
+            LOGGER.warn("[Train] {} has no free hitch for {}; the trailer was not attached",
+                  (towingEnt == null) ? getDisplayName() : towingEnt.getDisplayName(), towed.getDisplayName());
+            removeTowedUnit(id);
+            towed.setTractor(Entity.NONE);
+            for (Entity otherTrailer : otherTrailers) {
+                otherTrailer.connectedUnits.remove(Integer.valueOf(id));
             }
         }
     }
@@ -17385,45 +17565,74 @@ public abstract class Entity extends TurnOrdered
             return;
         }
 
-        // Remove the designated trailer from the tractor's carried units
-        removeTowedUnit(id);
-        // Now, find and empty the transporter on the actual towing entity (trailer or tractor)
-        Entity towingEnt = game.getEntity(towed.getTowedBy());
-        if (towingEnt != null) {
-            towingEnt.connectedUnits.clear();
-            Transporter hitch = towingEnt.getHitchCarrying(id);
-            if (hitch != null) {
-                hitch.unload(towed);
+        // The dropped trailer and everything behind it leave the train together. Snapshot those ids before
+        // anything is detached: the bookkeeping lists are emptied as the units come off, and one of them is the
+        // list being walked.
+        List<Integer> detachedIds = new ArrayList<>();
+        detachedIds.add(id);
+        for (int trailingId : towed.getConnectedUnits()) {
+            if ((trailingId != tractor.getId()) && !detachedIds.contains(trailingId)) {
+                detachedIds.add(trailingId);
             }
         }
-        // If there are other trailers behind the one being dropped, disconnect all of them from the tractor and from
-        // each other, so they can be picked up again later
-        for (int i : towed.getConnectedUnits()) {
-            Entity trailer = game.getEntity(i);
 
-            if (trailer == null) {
+        for (int detachedId : detachedIds) {
+            // Train membership is held by the tractor heading the train, not by this entity. disconnectUnit is
+            // also called on a mid-train trailer, and dropping the membership here would leave the tractor still
+            // listing trailers it no longer tows.
+            tractor.removeTowedUnit(detachedId);
+
+            Entity detached = game.getEntity(detachedId);
+            if (detached == null) {
                 continue;
             }
 
-            trailer.setTractor(Entity.NONE);
-            tractor.removeTowedUnit(i);
-            towingEnt = game.getEntity(trailer.getTowedBy());
-
-            if (towingEnt != null) {
-                Transporter hitch = towingEnt.getHitchCarrying(i);
+            // Free the hitch this unit sits on. The unit ahead of it may be staying with the train, so clear its
+            // towing link too rather than leaving it pointing at a trailer that has gone.
+            Entity towingEntity = game.getEntity(detached.getTowedBy());
+            if (towingEntity != null) {
+                Transporter hitch = towingEntity.getHitchCarrying(detachedId);
                 if (hitch != null) {
-                    hitch.unload(trailer);
+                    hitch.unload(detached);
                 }
+                towingEntity.setTowing(Entity.NONE);
             }
 
-            trailer.setTowedBy(Entity.NONE);
-            trailer.connectedUnits.clear();
+            detached.setTractor(Entity.NONE);
+            detached.setTowedBy(Entity.NONE);
+            detached.setTowing(Entity.NONE);
+            detached.connectedUnits.clear();
         }
-        // Update these last, or we get concurrency issues
-        towed.setTractor(Entity.NONE);
-        towed.setTowedBy(Entity.NONE);
-        towed.setTowing(Entity.NONE);
-        towed.connectedUnits.clear();
+
+        // Whatever is still in the train has to forget the units that just left, or a later tow reads them back
+        // as members and hitches them a second time.
+        tractor.connectedUnits.removeAll(detachedIds);
+        for (int remainingId : tractor.getAllTowedUnits()) {
+            Entity remaining = game.getEntity(remainingId);
+
+            if (remaining != null) {
+                remaining.connectedUnits.removeAll(detachedIds);
+            }
+        }
+
+        // Weapons on either side of the split may be linked to ammo bins on the other side. Those links survive the
+        // uncoupling on their own and the firing path never re-checks them, so drop them here. This runs only after
+        // every tow field above has settled, because the check reads them to decide what is still legal.
+        TrainAmmoSharing.dropUncoupledAmmoLinks(tractor);
+        for (int remainingId : tractor.getAllTowedUnits()) {
+            Entity remaining = game.getEntity(remainingId);
+
+            if (remaining != null) {
+                TrainAmmoSharing.dropUncoupledAmmoLinks(remaining);
+            }
+        }
+        for (int detachedId : detachedIds) {
+            Entity detached = game.getEntity(detachedId);
+
+            if (detached != null) {
+                TrainAmmoSharing.dropUncoupledAmmoLinks(detached);
+            }
+        }
     }
 
     /**
@@ -18036,8 +18245,8 @@ public abstract class Entity extends TurnOrdered
 
     /**
      * Returns the Force Generator mission roles declared in this unit's file as raw comma-separated text, e.g.
-     * "fire_support,urban". Blank when the file declares none, in which case the Force Generator derives roles from
-     * the unit itself.
+     * "fire_support,urban". Blank when the file declares none, in which case the Force Generator derives roles from the
+     * unit itself.
      *
      * @return the mission role text, never {@code null}
      */
@@ -18381,6 +18590,15 @@ public abstract class Entity extends TurnOrdered
      * @since 0.50.10
      */
     public boolean canPerformSpaceSalvageOperations() {
+        return false;
+    }
+
+    /**
+     * Returns whether this unit is a chassis-familiarity-eligible type for MekHQ's Familiarity system
+     *
+     * @return {@code true} if familiarity is tracked for this unit
+     */
+    public boolean isChassisFamiliarityEligible() {
         return false;
     }
 }

@@ -37,6 +37,9 @@ import megamek.common.Player;
 import megamek.common.Report;
 import megamek.common.enums.GamePhase;
 import megamek.common.event.GameVictoryEvent;
+import megamek.common.options.IOption;
+import megamek.common.options.OptionsConstants;
+import megamek.common.rules.core.CoreRulesManager;
 import megamek.common.units.Entity;
 import megamek.server.ServerHelper;
 
@@ -46,12 +49,35 @@ record TWPhaseEndManager(TWGameManager gameManager) {
         switch (gameManager.getGame().getPhase()) {
             case LOUNGE:
                 gameManager.getGame().addReports(gameManager.getMainPhaseReport());
-                // RULES initialize the rules as per the current game options
-                gameManager.getGame().initializeRulesManager();
+                // Case for if the options didn't set the rules properly 
+                IOption rules_system = gameManager.getGame().getOptions().getOption(OptionsConstants.RULES_SYSTEM);
+                String loadedOption = (gameManager.getGame().rulesManager instanceof CoreRulesManager) ?
+                      OptionsConstants.RULES_CORE : OptionsConstants.RULES_TW;
+                if (rules_system == null) {
+                    gameManager.getGame().initializeRulesManager(OptionsConstants.RULES_CORE);
+                } else if (!rules_system.stringValue().equals(loadedOption)) {
+                    gameManager.getGame().initializeRulesManager(rules_system.stringValue());
+                }
                 gameManager.changePhase(GamePhase.EXCHANGE);
                 break;
             case EXCHANGE:
             case STARTING_SCENARIO:
+                gameManager.getGame().addReports(gameManager.getMainPhaseReport());
+                // objectives are placed before artillery is pre-sighted and mines are laid: both of those
+                // decisions depend on knowing where the objectives are
+                boolean usesObjectives = gameManager.getGame().getOptions()
+                      .booleanOption(OptionsConstants.VICTORY_USE_OBJECTIVES);
+                // the ground-object map is keyed by hex alone, with no board id, so objectives can only
+                // address a single-board ground game; multi-board games skip the phase
+                boolean isSingleGroundBoardGame = (gameManager.getGame().getBoards().size() == 1)
+                      && gameManager.getGame().getBoard().isGround();
+                if (usesObjectives && isSingleGroundBoardGame) {
+                    gameManager.changePhase(GamePhase.VICTORY_SETUP);
+                } else {
+                    gameManager.changePhase(GamePhase.SET_ARTILLERY_AUTO_HIT_HEXES);
+                }
+                break;
+            case VICTORY_SETUP:
                 gameManager.getGame().addReports(gameManager.getMainPhaseReport());
                 gameManager.changePhase(GamePhase.SET_ARTILLERY_AUTO_HIT_HEXES);
                 break;
@@ -90,6 +116,9 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 // NOTE: now that aerospace can come and go from the battlefield, I need to update the
                 // deployment table every round. I think this it is OK to go here. (Taharqa)
                 gameManager.getGame().setupDeployment();
+                // whether there is a deployment phase at all is decided here, and when the answer is no nothing is
+                // said - so a unit that quietly missed its arrival round looks the same as one that never existed
+                DeploymentDiagnostics.logDeploymentDecision(gameManager.getGame());
                 if (gameManager.getGame().shouldDeployThisRound()) {
                     gameManager.changePhase(GamePhase.DEPLOYMENT);
                 } else {
@@ -143,7 +172,7 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 gameManager.changePhase(GamePhase.FIRING);
                 break;
             case FIRING:
-                // write Weapon Attack Phase header
+                // write Ranged Attack Phase header
                 gameManager.addReport(new Report(3000, Report.PUBLIC));
                 // Add ghost target reports (resolved during PRE_FIRING, displayed here)
                 gameManager.addGhostTargetReports();
@@ -164,6 +193,7 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 gameManager.checkForPSRFromDamage();
                 gameManager.cleanupDestroyedNarcPods();
                 gameManager.addReport(gameManager.resolvePilotingRolls());
+                gameManager.addReport(gameManager.resolveCrewConsciousness());
                 gameManager.checkForFlawedCooling();
                 // check phase report
                 if (gameManager.getMainPhaseReport().size() > 1) {
@@ -193,6 +223,7 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 gameManager.applyBuildingDamage();
                 gameManager.checkForPSRFromDamage();
                 gameManager.addReport(gameManager.resolvePilotingRolls());
+                gameManager.addReport(gameManager.resolveCrewConsciousness());
                 gameManager.resolveSinkVees();
                 gameManager.cleanupDestroyedNarcPods();
                 gameManager.checkForFlawedCooling();
@@ -256,6 +287,7 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 gameManager.applyBuildingDamage();
                 gameManager.checkForPSRFromDamage();
                 gameManager.addReport(gameManager.resolvePilotingRolls());
+                gameManager.addReport(gameManager.resolveCrewConsciousness());
 
                 gameManager.cleanupDestroyedNarcPods();
                 gameManager.checkForFlawedCooling();
@@ -283,6 +315,8 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 gameManager.changePhase(GamePhase.PREMOVEMENT);
                 break;
             case END:
+                gameManager.addReport(gameManager.resolveCrewConsciousness());
+                gameManager.addReport(C3EmergencyMasterProcessor.processEndPhase(gameManager.getGame()));
                 // remove any entities that died in the heat/end phase before
                 // checking for victory
                 gameManager.resetEntityPhase(GamePhase.END);
@@ -294,6 +328,10 @@ record TWPhaseEndManager(TWGameManager gameManager) {
                 );
                 // Sync remaining ECM fields to clients
                 gameManager.sendSyncTemporaryECMFields();
+
+                // Resolve objective control and score victory points before the victory check so the
+                // check sees this round's tally
+                gameManager.resolveObjectives();
 
                 boolean victory = gameManager.victory(); // note this may add reports
                 // check phase report

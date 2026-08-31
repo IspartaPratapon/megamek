@@ -42,6 +42,7 @@ import static megamek.common.game.IGame.LOGGER;
 
 import java.io.Serial;
 
+import megamek.common.SourceBookCode;
 import megamek.common.SimpleTechLevel;
 import megamek.common.ToHitData;
 import megamek.common.actions.WeaponAttackAction;
@@ -79,6 +80,7 @@ public class ISPulseLaserMediumPrototype extends PulseLaserWeapon {
         shortName = "Medium Pulse Laser (P)";
         flags = flags.or(F_PROTOTYPE);
         heat = 4;
+        heatAdjustmentForBvCalculation = 3;
         damage = 6;
         toHitModifier = -1;
         shortRange = 2;
@@ -93,7 +95,7 @@ public class ISPulseLaserMediumPrototype extends PulseLaserWeapon {
         criticalSlots = 1;
         bv = 43;
         cost = 300000;
-        rulesRefs = "67, IO:AE";
+        rulesRefs = rulesRefs(SourceBookCode.IO_AE, 67);
         techAdvancement.setTechBase(TechBase.IS)
               .setIntroLevel(false)
               .setUnofficial(false)

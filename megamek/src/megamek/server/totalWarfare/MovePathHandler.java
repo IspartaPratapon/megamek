@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2024-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -46,6 +46,7 @@ import megamek.common.Hex;
 import megamek.common.HitData;
 import megamek.common.IndustrialElevator;
 import megamek.common.LosEffects;
+import megamek.common.ManeuverType;
 import megamek.common.MPCalculationSetting;
 import megamek.common.Player;
 import megamek.common.Report;
@@ -265,6 +266,25 @@ class MovePathHandler extends AbstractTWRuleHandler {
         elevatorReport.add(direction);
         elevatorReport.add(curElevation);
         addReport(elevatorReport);
+    }
+
+    /**
+     * Checks whether the TW p.54 rule applies that VTOL-capable creatures must spend 1 MP per turn, even if
+     * remaining stationary. This is a pure check with no side effects: when it returns {@code true}, the caller
+     * ({@code processMovement()}) converts the entity's movement type to
+     * {@link EntityMovementType#MOVE_VTOL_WALK} and records 1 MP spent, so an airborne beast-mounted platoon
+     * (e.g. Branth) that holds its hex still counts as having walked.
+     *
+     * @param entity the entity whose movement was just processed
+     *
+     * @return {@code true} if the entity is airborne VTOL beast-mounted infantry that did not move this turn
+     */
+    static boolean mustSpendStationaryFlightMP(Entity entity) {
+        return (entity instanceof ConvInfantry beastInfantry)
+              && (beastInfantry.getMount() != null)
+              && beastInfantry.getMount().movementMode().isVTOL()
+              && entity.isAirborneVTOLorWIGE()
+              && (entity.moved == EntityMovementType.MOVE_NONE);
     }
 
     void processMovement() {
@@ -1061,6 +1081,10 @@ class MovePathHandler extends AbstractTWRuleHandler {
         } else {
             entity.underwaterRounds = 0;
         }
+        if (mustSpendStationaryFlightMP(entity)) {
+            entity.moved = EntityMovementType.MOVE_VTOL_WALK;
+            entity.mpUsed = Math.max(entity.mpUsed, 1);
+        }
         entity.setClimbMode(curClimbMode);
         if (!sideslipped && !fellDuringMovement && !crashedDuringMovement
               && (entity.getMovementMode() == EntityMovementMode.VTOL)) {
@@ -1090,7 +1114,14 @@ class MovePathHandler extends AbstractTWRuleHandler {
         }
 
         // if we ran with destroyed hip or gyro, we need a psr
-        rollTarget = entity.checkRunningWithDamage(overallMoveType);
+        rollTarget = entity.checkRunningWithDamage(overallMoveType, md.getHexesMoved());
+        if (rollTarget.getValue() != TargetRoll.CHECK_FALSE && entity.canFall()) {
+            gameManager.doSkillCheckInPlace(entity, rollTarget);
+        }
+
+        // if we moved a hex with a destroyed leg, but it was not a run
+        rollTarget = Game.rulesManager.getRulesPSR().checkWalkWithLegDestroyed(entity,
+              overallMoveType, md.getHexesMoved());
         if (rollTarget.getValue() != TargetRoll.CHECK_FALSE && entity.canFall()) {
             gameManager.doSkillCheckInPlace(entity, rollTarget);
         }
@@ -1683,7 +1714,7 @@ class MovePathHandler extends AbstractTWRuleHandler {
             // let everyone know about what just happened
             // Skip if we already sent an EMP popup this move (avoid duplicate popups)
             if ((gameManager.getMainPhaseReport().size() > 1) && !sentEMPPopupThisMove) {
-                gameManager.send(entity.getOwner().getId(), gameManager.createSpecialReportPacket());
+                gameManager.sendNewSpecialReportsTo(entity.getOwner().getId());
             }
         } else {
             if (entity.getMovementMode() == EntityMovementMode.WIGE) {
@@ -2091,8 +2122,8 @@ class MovePathHandler extends AbstractTWRuleHandler {
 
                         // If we aren't at the end, send a special report
                         if ((getGame().getTurnIndex() + 1) < getGame().getTurnsList().size()) {
-                            gameManager.send(hiddenEntity.getOwner().getId(), gameManager.createSpecialReportPacket());
-                            gameManager.send(this.entity.getOwner().getId(), gameManager.createSpecialReportPacket());
+                            gameManager.sendNewSpecialReportsTo(hiddenEntity.getOwner().getId());
+                            gameManager.sendNewSpecialReportsTo(this.entity.getOwner().getId());
                         }
 
                         // End this entity's turn _without_ updating its position to the current step, because the
@@ -2129,8 +2160,8 @@ class MovePathHandler extends AbstractTWRuleHandler {
 
                         // If we aren't at the end, send a special report
                         if ((getGame().getTurnIndex() + 1) < getGame().getTurnsList().size()) {
-                            gameManager.send(hiddenEntity.getOwner().getId(), gameManager.createSpecialReportPacket());
-                            gameManager.send(this.entity.getOwner().getId(), gameManager.createSpecialReportPacket());
+                            gameManager.sendNewSpecialReportsTo(hiddenEntity.getOwner().getId());
+                            gameManager.sendNewSpecialReportsTo(this.entity.getOwner().getId());
                         }
 
                         curFacing = this.entity.getFacing();
@@ -2397,7 +2428,26 @@ class MovePathHandler extends AbstractTWRuleHandler {
 
                 rollTarget = a.checkManeuver(step, overallMoveType);
                 if (rollTarget.getValue() != TargetRoll.CHECK_FALSE) {
-                    if (!gameManager.doSkillCheckManeuver(entity, rollTarget)) {
+                    // Announce the maneuver itself, separately from the control roll: the roll line is
+                    // skipped entirely on an automatic success, and a fighter that suddenly reverses
+                    // facing with no explanation reads as a bug to the opposing player.
+                    Report maneuverReport = new Report(9604);
+                    maneuverReport.subject = entity.getId();
+                    maneuverReport.addDesc(entity);
+                    maneuverReport.add(ManeuverType.getTypeName(step.getManeuverType()));
+                    addReport(maneuverReport);
+                    // The roll reports land in the phase report as usual; capture them so announcement
+                    // and result can also be pushed at the moment they happen as a kill-feed toast (the
+                    // climbing-collapse / EMP-mine pattern), instead of surfacing only in the
+                    // end-of-phase round report.
+                    int reportsBefore = gameManager.getMainPhaseReport().size();
+                    boolean maneuverFailed = !gameManager.doSkillCheckManeuver(entity, rollTarget);
+                    Vector<Report> maneuverSpecial = new Vector<>();
+                    maneuverSpecial.add(maneuverReport);
+                    maneuverSpecial.addAll(gameManager.getMainPhaseReport()
+                          .subList(reportsBefore, gameManager.getMainPhaseReport().size()));
+                    gameManager.sendSpecialReport(maneuverSpecial);
+                    if (maneuverFailed) {
                         a.setFailedManeuver(true);
                         int forward = Math.max(step.getVelocityLeft() / 2, 1);
                         if (forward < step.getVelocityLeft()) {
@@ -2701,11 +2751,11 @@ class MovePathHandler extends AbstractTWRuleHandler {
 
             if (rollTarget.getValue() != TargetRoll.CHECK_FALSE) {
                 // Unless we're an ICE- or fuel cell-powered IndustrialMek,
-                // standing up builds heat.
+                // standing up may build heat.
                 if ((entity instanceof Mek) && entity.hasEngine() && !(((Mek) entity).isIndustrial()
                       && ((entity.getEngine().getEngineType() == Engine.COMBUSTION_ENGINE)
                       || (entity.getEngine().getEngineType() == Engine.FUEL_CELL)))) {
-                    entity.heatBuildup += 1;
+                    entity.heatBuildup += Game.rulesManager.getRulesHeat().standingHeat();
                 }
                 entity.setProne(false);
                 // entity.setHullDown(false);
@@ -2800,7 +2850,7 @@ class MovePathHandler extends AbstractTWRuleHandler {
                               entity.getId(), target.getTargetType(),
                               target.getId(), target.getPosition());
                         entity.setDisplacementAttack(caa);
-                        getGame().addCharge(caa);
+                        getGame().addDisplacementAttack(caa);
                         charge = caa;
                     } else {
                         String message = "Illegal charge!! " + entity.getDisplayName() +
@@ -2819,7 +2869,7 @@ class MovePathHandler extends AbstractTWRuleHandler {
                               target.getId(), target.getPosition());
                         entity.setDisplacementAttack(raa);
                         entity.setRamming(true);
-                        getGame().addCharge(raa);
+                        getGame().addDisplacementAttack(raa);
                         charge = raa;
                     } else {
                         String message = "Illegal charge!! " + entity.getDisplayName()
@@ -2861,13 +2911,15 @@ class MovePathHandler extends AbstractTWRuleHandler {
                         // log the error, then put some defaults in for the DFA and proceed as if the
                         // target had been moved/destroyed
                     } else {
+                        // A DFA step only carries a target position when the target hex was picked in a dialog, so
+                        // report the hex the step lands in instead - that is the one the player is looking at.
                         String errorMessage = "Illegal DFA by " + entity.getDisplayName()
-                              + " against non-existent entity at " + step.getTargetPosition();
+                              + " against non-existent entity at " + step.getPosition();
                         gameManager.sendServerChat(errorMessage);
                         logger.error(errorMessage);
                         targetID = Entity.NONE;
-                        // doesn't really matter, DFA processing will cut out early if target resolves
-                        // as null
+                        // The physical phase lands the attacker in the target hex as if the target had been
+                        // destroyed, so the unit still comes down even though the attack does nothing.
                         targetType = Targetable.TYPE_ENTITY;
                     }
 
@@ -2875,8 +2927,9 @@ class MovePathHandler extends AbstractTWRuleHandler {
                           targetType, targetID,
                           step.getPosition());
                     entity.setDisplacementAttack(daa);
-                    entity.setElevation(step.getElevation());
-                    getGame().addCharge(daa);
+                    entity.setElevation(Game.rulesManager.getRulesMovement().getDFAElevation(entity.getGame(),
+                                entity.getId(), targetID, step));
+                    getGame().addDisplacementAttack(daa);
                     charge = daa;
 
                 } else {
@@ -4132,7 +4185,13 @@ class MovePathHandler extends AbstractTWRuleHandler {
                 if (null != step.getTargetPosition()) {
                     unloadPos = step.getTargetPosition();
                 }
-                if (!gameManager.disconnectUnit(entity, unloaded, unloadPos)) {
+                // An off board train stays hooked up. There is no board hex to drop a trailer in, so letting one
+                // uncouple would leave it off board with nothing holding its place. The movement display hides the
+                // button, so reaching here means the request did not come from it.
+                if (entity.isOffBoard()) {
+                    logger.warn("[Train] refused to disconnect {} from {}: the train is off board",
+                          unloaded.getDisplayName(), entity.getDisplayName());
+                } else if (!gameManager.disconnectUnit(entity, unloaded, unloadPos)) {
                     logger.error("Server was told to disconnect {} from {} into {}",
                           unloaded.getDisplayName(),
                           entity.getDisplayName(),
