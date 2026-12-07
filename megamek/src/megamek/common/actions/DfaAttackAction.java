@@ -37,22 +37,20 @@ package megamek.common.actions;
 import java.io.Serial;
 import java.util.ListIterator;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.Messages;
 import megamek.common.CriticalSlot;
 import megamek.common.Player;
 import megamek.common.ToHitData;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.board.Coords;
 import megamek.common.compute.Compute;
 import megamek.common.enums.MoveStepType;
-import megamek.common.equipment.MiscType;
 import megamek.common.game.Game;
 import megamek.common.moves.MovePath;
 import megamek.common.moves.MoveStep;
 import megamek.common.options.OptionsConstants;
 import megamek.common.rolls.TargetRoll;
-import megamek.common.units.BipedMek;
 import megamek.common.units.Dropship;
 import megamek.common.units.Entity;
 import megamek.common.units.EntityMovementType;
@@ -355,9 +353,10 @@ public class DfaAttackAction extends DisplacementAttackAction {
         toHit.append(Compute.getTargetMovementModifier(game, targetId));
 
         // piloting skill differential
-        if ((ae.getCrew().getPiloting() != te.getCrew().getPiloting())) {
-            toHit.addModifier(Game.rulesManager.getRulesPhysical().getPilotDiffModifier(ae.getCrew().getPiloting(),
-                  te.getCrew().getPiloting(), te.isImmobile()), "piloting skill differential");
+        int pilotDiffModifier = Game.rulesManager.getRulesPhysical()
+              .getPilotDiffModifier(ae.getCrew().getPiloting(), te.getCrew().getPiloting(), te.isImmobile());
+        if (pilotDiffModifier != 0) {
+            toHit.addModifier(pilotDiffModifier, "piloting skill differential");
         }
 
         // attacker is spotting (no penalty with second pilot in command console)

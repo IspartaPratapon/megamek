@@ -32,22 +32,13 @@
  */
 package megamek.client.ui.dialogs.advancedsearch;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.HashSet;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 import java.util.stream.IntStream;
 
+import jakarta.annotation.Nullable;
 import megamek.common.Messages;
 import megamek.common.SourceBookCode;
 import megamek.common.SourceBooks;
-import megamek.common.annotations.Nullable;
 import megamek.common.loaders.MekSummary;
 import megamek.common.units.Entity;
 import megamek.common.util.StringUtil;
@@ -1038,7 +1029,7 @@ public class MekSearchFilter {
 
                     int currQty = qtyIter.next();
 
-                    if (null == currEq) {
+                    if (currEq == null) {
                         LOGGER.debug("List<String> currEq is null");
                         return false;
                     }

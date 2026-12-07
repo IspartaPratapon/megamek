@@ -47,6 +47,14 @@ public class TWRulesUnderwater extends RulesUnderwater {
     }
 
     /**
+     * TW p.121 applies the effects of the individual components in a breached leg.
+     */
+    @Override
+    public boolean treatBreachedLegAsDestroyed() {
+        return false;
+    }
+
+    /**
      * Crossing the waterline blocks LOS
      *
      * @return true if water blocks line of sight
@@ -94,5 +102,15 @@ public class TWRulesUnderwater extends RulesUnderwater {
     @Override
     public int getExtremeRange(WeaponType weaponType) {
         return weaponType.getWExtremeRange();
+    }
+
+    @Override
+    public boolean allowsLosRange(WeaponType weaponType) {
+        return true;
+    }
+
+    @Override
+    public boolean breachOnLowRoll() {
+        return false;
     }
 }

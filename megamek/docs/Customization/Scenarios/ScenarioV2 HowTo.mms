@@ -69,6 +69,17 @@ map:
     - file: AGoAC Maps/16x17 Grassland 4.board
   modify: rotate
 
+# a random board from one or more directories inside the boards directory (only board files directly in them)
+# an empty text ("") means the boards directory itself
+map:
+  random: [ AGoAC Maps ]
+
+# bridgecf: sets the construction factor of every bridge on the board; works with file:, surprise:, random:
+# and combined boards
+map:
+  file: AGoAC Maps/16x17 Grassland 2.board
+  bridgecf: 60
+
 # add modifiers to a single board
 map:
   file: AGoAC Maps/16x17 Grassland 2.board
@@ -269,10 +280,11 @@ factions:
               - [2,2]
               - [5,5]
 
+    # Minefields the player may place during deployment; give only the kinds that are needed
+    # kinds: conventional, command, vibra, active, inferno, emp
     minefields:                               # optional, availability depending on game type
-    - conventional: 2
-    - command: 0
-    - vibra: 2
+      conventional: 2
+      vibra: 2
     camo: clans/wolf/Alpha Galaxy.jpg         # image file, relative to the scenario file, or in data/camos otherwise
                                               # use slashes
 
@@ -314,12 +326,19 @@ factions:
 
 #        elevation: 5                            # default: 5 for airborne ground; can be used in place of altitude
 #        altitude: 8                             # default: 5 for aero
-        status: prone, hidden                   # default: none; values: shutdown, hulldown, prone, hidden
+        status: [ prone, hidden ]               # default: none; values: shutdown, hulldown, prone, hidden
+                                                # several values must be a list in brackets
 
         # Optional: the force is given as it is written to MUL files; from upper (regiment) to lower (lance) level
         # each level is <name>|<force id>; separate levels by a double pipe ||
         # the force ids are used to distinguish different forces with the same name (e.g. multiple "Assault Lance")
         force: 2nd Sword of Light|21||Zakahashi's Zombies|22||Assault Lance|23
+
+        # random pre-existing damage from the Pre-Existing Damage Table (FSW p.144), the same roll as the
+        # unit editor's Pre-Existing Damage button; values: none, light, moderate, heavy, or random to roll the table
+        # rolled anew each time the scenario loads, added on top of remaining: and crits: below
+        # never destroys or immobilizes the unit; only Meks, vehicles and fighters, other units are left undamaged
+        damage: moderate
 
         # pre-applied damage may assign remaining armor and internal structure values. Values
         # higher than the undamaged values of the unit are ignored. Negative values set to 0 (TODO)
@@ -350,13 +369,22 @@ factions:
           # motive: 1
           # firecontrol: 1
 
+        # damagepoints: deals this many points of damage when the game starts, in hits of 5 on random front
+        # locations (as the V1 key Damage did). The hits follow the normal damage rules: they can cause critical
+        # hits and can destroy the unit. For a rolled damage level that never destroys the unit, use damage:
+        damagepoints: 20
+
         # ammo types and reduced amount
         # this usually requires looking up the unit file and possibly AmmoType.java for the type designations
         ammo:
-          LA:
-            slot: 5
-            shots: 2
-            # type: xyz (TODO)
+          LA:                                   # a list (use dashes), even for a single slot
+            - slot: 5
+              shots: 2
+            # type: swaps the ammo in the slot for another munition, by its internal name; the bin is refilled and
+            # any shots: value is applied afterwards. The new type must fit the bin and the weapon it feeds
+            # (same ammo family, rack size and weight); otherwise the scenario does not load
+            - slot: 6
+              type: IS Ammo LRM-20 Artemis-capable
 
         # Bombs for any IBomber types (LAM and aero units);
         bombs:
@@ -393,6 +421,21 @@ factions:
           hits: 3
           # Optional: a portrait, relative to data/images/portraits
           portrait: Male/MechWarrior/MW_M_13.png
+          # Optional: Edge points; Edge is only spent in play when the game option edge is on (options: on: - edge)
+          edge: 3
+          # Optional: SPAs, implants and Edge triggers, by their option name (see PilotOptions / OptionsConstants)
+          # a bare name switches an ability on; name: value sets a value
+          # SPAs only work in play when the game option pilot_advantages is on (options: on: - pilot_advantages)
+          # an unknown name stops the scenario from loading
+          abilities:
+            - dodge_maneuver
+            - weapon_specialist: Medium Laser
+            - edge_when_tac: false              # this pilot will not spend Edge on a TAC
+
+        # Optional: this unit is its force's commander; default: false
+        commander: true
+        # Optional, Meks and fighters: let the pilot eject automatically; default: the auto-eject client setting
+        autoeject: false
 
     # Carryable objects. These currently have no real owner, but if they are not pre-deployed, the present
     # player will deploy them. When pre-deployed (at: [ x, y ]), the owner is currently irrelevant.
@@ -458,8 +501,8 @@ factions:
         #      y: 4                                    # must have both x and y or neither
         elevation: 5                            # default: 5 for airborne ground; can be used in place of altitude
         altitude: 8                             # default: 5 for aero
-        status: prone, hidden                   # default: none; other values: shutdown, hulldown
-        offboard: N                             # default: not offboard; values: N, E, S, W
+        status: [ prone, hidden ]               # default: none; other values: shutdown, hulldown
+        offboard: NORTH                         # default: not offboard; values: NORTH, EAST, SOUTH, WEST
         crew:                                   # default: unnamed 4/5 pilot
           name: Cpt. Frederic Nguyen
           piloting: 4
@@ -468,7 +511,7 @@ factions:
         fullname: Atlas AS7-D
         x: 5
         y: 3
-        reinforce: 2                            # default: deploy at start; here: reinforce at the start of round 2
+        deploymentround: 2                      # default: deploy at start; here: reinforce at the start of round 2
         # cannot be combined with a position
         crew:
           name: Cpt. Rhonda Snord

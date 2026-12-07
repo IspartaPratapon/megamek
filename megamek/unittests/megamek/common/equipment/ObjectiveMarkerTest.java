@@ -35,6 +35,7 @@ package megamek.common.equipment;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -46,12 +47,11 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
-
 import java.util.List;
 
 import megamek.common.Player;
-import megamek.common.equipment.ObjectiveScoringScheme.HoldCounting;
 import megamek.common.board.Coords;
+import megamek.common.equipment.ObjectiveScoringScheme.HoldCounting;
 import megamek.common.game.Game;
 import megamek.common.moves.MoveStep;
 import megamek.common.units.Entity;
@@ -73,6 +73,8 @@ class ObjectiveMarkerTest {
         assertFalse(marker.canBePickedUp(true));
         assertFalse(marker.canBePickedUp(false));
         assertFalse(marker.isDestroyed());
+        // a new point is one placed during the game, which a reset to the lobby clears
+        assertFalse(marker.isPresentAtGameStart());
     }
 
     @Test
@@ -124,6 +126,40 @@ class ObjectiveMarkerTest {
     }
 
     @Test
+    void testOnlyPotentialTogetherWithFalseIsAForbiddenCombination() {
+        ObjectiveMarker marker = new ObjectiveMarker();
+        marker.setFragile(true);
+        marker.setMobile(true);
+        assertFalse(marker.hasPotentialAndFalseVariants(), "Fragile and Mobile combine with anything");
+
+        marker.setPotential(true);
+        assertFalse(marker.hasPotentialAndFalseVariants(), "Potential alone is allowed");
+
+        marker.setPotential(false);
+        marker.setFalseObjective(true);
+        assertFalse(marker.hasPotentialAndFalseVariants(), "False alone is allowed");
+
+        marker.setPotential(true);
+        assertTrue(marker.hasPotentialAndFalseVariants());
+    }
+
+    @Test
+    void testEveryHeldSchemeButNotScanCanBePotential() {
+        for (ObjectiveScoringScheme.SchemePreset preset : ObjectiveScoringScheme.SchemePreset.values()) {
+            boolean isScan = preset == ObjectiveScoringScheme.SchemePreset.SCAN;
+            assertEquals(!isScan, ObjectiveMarker.canBePotential(preset), preset.name());
+        }
+    }
+
+    @Test
+    void testOnlyARaidPointCanBeMobile() {
+        for (ObjectiveScoringScheme.SchemePreset preset : ObjectiveScoringScheme.SchemePreset.values()) {
+            boolean isRaid = preset == ObjectiveScoringScheme.SchemePreset.RAID;
+            assertEquals(isRaid, ObjectiveMarker.canBeMobile(preset), preset.name());
+        }
+    }
+
+    @Test
     void testAnyDamageDestroys() {
         ObjectiveMarker marker = new ObjectiveMarker();
 
@@ -150,6 +186,7 @@ class ObjectiveMarkerTest {
         marker.setInvulnerable(true);
         marker.setController(4, ObjectiveMarker.NO_CONTROLLER);
         marker.setLobbyPosition(new Coords(7, 9));
+        marker.setPresentAtGameStart(true);
 
         ByteArrayOutputStream byteStream = new ByteArrayOutputStream();
         try (ObjectOutputStream objectOutputStream = new ObjectOutputStream(byteStream)) {
@@ -178,6 +215,9 @@ class ObjectiveMarkerTest {
         assertEquals(4, restoredMarker.getControllingTeam());
         assertEquals(ObjectiveMarker.NO_CONTROLLER, restoredMarker.getControllingPlayerId());
         assertEquals(new Coords(7, 9), restoredMarker.getLobbyPosition());
+        // the Victory Setup phase sends the board back as serialized markers, so losing this would turn a
+        // scenario's points into ones the next reset clears
+        assertTrue(restoredMarker.isPresentAtGameStart());
     }
 
     @Test
@@ -248,5 +288,165 @@ class ObjectiveMarkerTest {
         assertEquals(HoldCounting.CUMULATIVE, restoredScheme.getHoldCounting());
         assertEquals(3, restoredScheme.getHeldTurns(2, ObjectiveScoringScheme.NO_SIDE));
         assertFalse(restoredScheme.isDecided());
+    }
+
+    @Test
+    void testRaidPayoutSurvivesSerialization() throws Exception {
+        ObjectiveMarker marker = new ObjectiveMarker();
+        marker.setScoringScheme(ObjectiveScoringScheme.raid(ObjectiveScoringScheme.RaidPayout.AT_GAME_END));
+
+        ByteArrayOutputStream byteStream = new ByteArrayOutputStream();
+        try (ObjectOutputStream objectOutput = new ObjectOutputStream(byteStream)) {
+            objectOutput.writeObject(marker);
+        }
+        ObjectiveMarker restored;
+        try (ObjectInputStream objectInput = new ObjectInputStream(
+              new ByteArrayInputStream(byteStream.toByteArray()))) {
+            restored = (ObjectiveMarker) objectInput.readObject();
+        }
+
+        assertEquals(ObjectiveScoringScheme.RaidPayout.AT_GAME_END, restored.getScoringScheme().getRaidPayout(),
+              "the payout chosen in Victory Setup must reach the server and the other clients");
+    }
+
+    @Test
+    void testANewRaidPointPaysEveryEndPhaseAsPrinted() {
+        assertEquals(ObjectiveScoringScheme.RaidPayout.EVERY_END_PHASE,
+              ObjectiveScoringScheme.raid().getRaidPayout());
+    }
+
+    // --- control retention (a mission with more points than units) ---
+
+    @Test
+    void testControlIsNotRetainedByDefault() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.hold(2,
+              ObjectiveScoringScheme.HoldCounting.CONSECUTIVE);
+        assertFalse(scheme.retainsControlWhenEmpty(),
+              "today's behaviour must be the default: an empty zone goes neutral");
+    }
+
+    @Test
+    void testRetentionSurvivesSerialization() throws Exception {
+        ObjectiveMarker marker = new ObjectiveMarker();
+        marker.getScoringScheme().setRetainsControlWhenEmpty(true);
+        marker.setController(ObjectiveMarker.NO_CONTROLLER, 3);
+
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream objectOutput = new ObjectOutputStream(bytes)) {
+            objectOutput.writeObject(marker);
+        }
+        ObjectiveMarker restored;
+        try (ObjectInputStream objectInput = new ObjectInputStream(
+              new ByteArrayInputStream(bytes.toByteArray()))) {
+            restored = (ObjectiveMarker) objectInput.readObject();
+        }
+
+        assertTrue(restored.getScoringScheme().retainsControlWhenEmpty(),
+              "a point set to keep its controller must still do so after being sent to a client");
+        assertEquals(3, restored.getControllingPlayerId(),
+              "and it must still remember who holds it");
+    }
+
+    // --- the board's compact progress reading (shown under the flag) ---
+
+    @Test
+    void testStandardAndRaidHaveNoProgressToShow() {
+        assertNull(ObjectiveScoringScheme.standard().progressLabel(),
+              "the printed per-turn scheme has no running counter");
+        assertNull(ObjectiveScoringScheme.raid().progressLabel(),
+              "raid scores once at the end and counts nothing on the way");
+    }
+
+    @Test
+    void testHoldShowsTurnsHeldAgainstTurnsNeeded() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.hold(3,
+              ObjectiveScoringScheme.HoldCounting.CONSECUTIVE);
+        assertEquals("0/3", scheme.progressLabel());
+        scheme.setHeldTurns(1, ObjectiveScoringScheme.NO_SIDE, 2);
+        assertEquals("2/3", scheme.progressLabel());
+    }
+
+    @Test
+    void testDefendShowsTheGripThatIsLeft() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.defend(4, 1);
+        assertEquals("4/4", scheme.progressLabel());
+        scheme.setDefendGrip(1);
+        assertEquals("1/4", scheme.progressLabel());
+    }
+
+    @Test
+    void testCaptureShowsTheMeter() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.capture(2, 1);
+        assertEquals("0/2", scheme.progressLabel());
+        scheme.setCaptureProgress(1, ObjectiveScoringScheme.NO_SIDE, 1);
+        assertEquals("1/2", scheme.progressLabel());
+    }
+
+    @Test
+    void testADecidedPointStopsShowingProgress() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.hold(2,
+              ObjectiveScoringScheme.HoldCounting.CONSECUTIVE);
+        scheme.setHeldTurns(1, ObjectiveScoringScheme.NO_SIDE, 2);
+        scheme.setSecuredBy(1, ObjectiveScoringScheme.NO_SIDE);
+        assertNull(scheme.progressLabel(), "a settled point has no progress left to make");
+    }
+
+    // --- how far along a point is, for the board's tint ---
+
+    @Test
+    void testHoldFractionGrowsWithTurnsHeldAndTheHolderLeads() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.hold(10,
+              ObjectiveScoringScheme.HoldCounting.CONSECUTIVE);
+        assertEquals(0.0, scheme.progressFraction(), 0.001);
+        scheme.setHeldTurns(2, ObjectiveScoringScheme.NO_SIDE, 1);
+        assertEquals(0.1, scheme.progressFraction(), 0.001, "one turn of ten is a tenth of the way");
+        scheme.setHeldTurns(2, ObjectiveScoringScheme.NO_SIDE, 9);
+        assertEquals(0.9, scheme.progressFraction(), 0.001);
+        assertEquals(new ObjectiveScoringScheme.CountedSide(2, ObjectiveScoringScheme.NO_SIDE),
+              scheme.leadingSide());
+    }
+
+    @Test
+    void testDefendFractionIsHowMuchGripHasDrained() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.defend(4, 1);
+        assertEquals(0.0, scheme.progressFraction(), 0.001, "full grip, nothing drained");
+        scheme.setDefendGrip(1);
+        assertEquals(0.75, scheme.progressFraction(), 0.001, "three of four drained");
+    }
+
+    @Test
+    void testStandardIsAlwaysFullyWhateverItIs() {
+        assertEquals(1.0, ObjectiveScoringScheme.standard().progressFraction(), 0.001);
+        assertNull(ObjectiveScoringScheme.standard().leadingSide());
+    }
+
+    @Test
+    void testTheSideAPointBelongsToIsNotWhoPlacedIt() {
+        // The placer keeps the point: ownership drives visibility, who may remove it and the return to the
+        // lobby, and a scan point commonly belongs to nobody or to an opponent of whoever put it down.
+        ObjectiveMarker marker = new ObjectiveMarker();
+        marker.setOwnerId(3);
+
+        marker.setBelongsToPlayerId(Player.PLAYER_NONE);
+
+        assertEquals(3, marker.getOwnerId(), "the placer still owns it, so Done does not claim it was never placed");
+        assertEquals(Player.PLAYER_NONE, marker.getBelongsToPlayerId(), "and it belongs to nobody");
+    }
+
+    @Test
+    void testAPointWithNoChosenSideBelongsToWhoeverPlacedIt() {
+        ObjectiveMarker marker = new ObjectiveMarker();
+        marker.setOwnerId(2);
+
+        assertEquals(2, marker.getBelongsToPlayerId(),
+              "a point from a save written before the choice existed keeps behaving as it always did");
+    }
+
+    @Test
+    void testADecidedPointIsFullyDecided() {
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.hold(3,
+              ObjectiveScoringScheme.HoldCounting.CONSECUTIVE);
+        scheme.setSecuredBy(1, ObjectiveScoringScheme.NO_SIDE);
+        assertEquals(1.0, scheme.progressFraction(), 0.001);
     }
 }

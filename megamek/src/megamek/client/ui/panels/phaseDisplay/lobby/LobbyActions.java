@@ -40,7 +40,6 @@ import static megamek.client.ui.panels.phaseDisplay.lobby.LobbyUtility.haveSingl
 import static megamek.client.ui.panels.phaseDisplay.lobby.LobbyUtility.isBlindDrop;
 import static megamek.client.ui.panels.phaseDisplay.lobby.LobbyUtility.isRealBlindDrop;
 
-import java.awt.Dimension;
 import java.util.*;
 import java.util.Map.Entry;
 import javax.swing.JFrame;
@@ -62,9 +61,10 @@ import megamek.client.ui.dialogs.abstractDialogs.ASStatsDialog;
 import megamek.client.ui.dialogs.customMek.BattlefieldSupportAssetConfigDialog;
 import megamek.client.ui.dialogs.customMek.BattlefieldSupportAssetDamageDialog;
 import megamek.client.ui.dialogs.customMek.CustomMekDialog;
-import megamek.client.ui.dialogs.lobby.TrainOrderDialog;
 import megamek.client.ui.dialogs.iconChooser.CamoChooserDialog;
+import megamek.client.ui.dialogs.lobby.TrainOrderDialog;
 import megamek.common.Player;
+import megamek.common.battlefieldSupport.BattlefieldSupportAsset;
 import megamek.common.bays.Bay;
 import megamek.common.enums.Gender;
 import megamek.common.enums.VariableRangeTargetingMode;
@@ -80,7 +80,6 @@ import megamek.common.net.packets.InvalidPacketDataException;
 import megamek.common.options.OptionsConstants;
 import megamek.common.strategicBattleSystems.SBFFormationConverter;
 import megamek.common.units.Crew;
-import megamek.common.battlefieldSupport.BattlefieldSupportAsset;
 import megamek.common.units.Entity;
 import megamek.common.units.FighterSquadron;
 import megamek.common.units.LandAirMek;
@@ -146,7 +145,8 @@ public class LobbyActions {
     }
 
     /**
-     * Sets/removes hidden deployment for the given entities. Sends an update to the server.
+     * Sets/removes hidden deployment for the given entities. Sends an update to the server. Units that cannot hide
+     * (see {@link Entity#canHide()}) are left visible, the same as in the unit's configuration dialog.
      */
     void applyHidden(Collection<Entity> entities, boolean newHidden) {
         if (!validateUpdate(entities)) {
@@ -154,9 +154,42 @@ public class LobbyActions {
         }
         Set<Entity> updateCandidates = new HashSet<>();
         for (Entity entity : entities) {
+            if (newHidden && !entity.canHide()) {
+                continue;
+            }
             if (entity.isHidden() != newHidden) {
                 entity.setHidden(newHidden);
                 updateCandidates.add(entity);
+            }
+        }
+        sendUpdates(updateCandidates);
+    }
+
+    /**
+     * Marks the given units as ones the mission wants scanned, or takes the marking off, and tells the server.
+     * Only a game master gets here, because only a game master sees the menu and only a game master may edit
+     * another side's units. Once any unit in the game is marked, only marked units are worth scanning, so this is
+     * how a convoy becomes the objective and its escort does not (Objectives series).
+     *
+     * @param entities the units to mark
+     * @param wanted   {@code true} to ask for them to be scanned, {@code false} to drop the request
+     */
+    void applyScanTarget(Collection<Entity> entities, boolean wanted) {
+        if (!validateUpdate(entities)) {
+            logger.debug("[Scan] Scan target change refused for {} unit(s): the lobby would not allow the update",
+                  entities.size());
+            return;
+        }
+        Set<Entity> updateCandidates = new HashSet<>();
+        for (Entity entity : entities) {
+            if (entity.isDesignatedScanTarget() != wanted) {
+                entity.setDesignatedScanTarget(wanted);
+                updateCandidates.add(entity);
+                // a local bot's unit is sent through the bot's own client, so name the sender for a playtest log
+                Client sender = correctSender(entity);
+                logger.info("[Scan] {} {} wanted for scanning, owned by {}, sent by {}", entity.getShortName(),
+                      wanted ? "marked" : "unmarked", entity.getOwner().getName(),
+                      (sender == null) ? "nobody" : sender.getLocalPlayer().getName());
             }
         }
         sendUpdates(updateCandidates);
@@ -328,6 +361,37 @@ public class LobbyActions {
     }
 
     /**
+     * Moves a force to the given place among its siblings (a top-level force among its owner's top-level forces), 0
+     * being the first. Used when a force is dragged between two rows of the force tree.
+     */
+    void forceMoveTo(Force force, int index) {
+        if (!areForcesEditable(List.of(force))) {
+            logger.info("[ForceOrder] Drag of {} refused: the local player may not edit it", force.getName());
+            LobbyErrors.showCannotConfigEnemies(frame());
+            return;
+        }
+        List<Force> changedForces = game().getForces().moveTo(force, index);
+        if (!changedForces.isEmpty()) {
+            client().sendUpdateForce(changedForces);
+        }
+    }
+
+    /**
+     * Moves a unit to the given place among its force's units, 0 being the first. Used when a unit is dragged between
+     * two rows of the force tree.
+     */
+    void forceMoveTo(Entity entity, int index) {
+        if (!validateUpdate(List.of(entity))) {
+            logger.info("[ForceOrder] Drag of {} refused: the local player may not edit it", entity.getShortName());
+            return;
+        }
+        List<Force> changedForces = game().getForces().moveTo(entity, index);
+        if (!changedForces.isEmpty()) {
+            client().sendUpdateForce(changedForces);
+        }
+    }
+
+    /**
      * Displays a CamoChooser to choose an individual camo for the given entities. The camo will only be applied to
      * units configurable by the local player, i.e. his own units or those of his bots.
      */
@@ -392,8 +456,8 @@ public class LobbyActions {
         boolean editable = allowCustomization(oneSelected);
 
         CustomMekDialog cmd = new CustomMekDialog(lobby.getClientGUI(), client, new ArrayList<>(standardUnits), editable);
-        cmd.setSize(new Dimension(GUIPreferences.getInstance().getCustomUnitWidth(),
-              GUIPreferences.getInstance().getCustomUnitHeight()));
+        cmd.setStoredSize(GUIPreferences.getInstance().getCustomUnitWidth(),
+              GUIPreferences.getInstance().getCustomUnitHeight());
         cmd.setTitle(Messages.getString("ChatLounge.CustomizeUnits"));
         cmd.setVisible(true);
         GUIPreferences.getInstance().setCustomUnitHeight(cmd.getSize().height);
@@ -453,8 +517,8 @@ public class LobbyActions {
             List<Entity> entities = new ArrayList<>();
             entities.add(entity);
             CustomMekDialog cmd = new CustomMekDialog(lobby.getClientGUI(), client, entities, editable);
-            cmd.setSize(new Dimension(GUIPreferences.getInstance().getCustomUnitWidth(),
-                  GUIPreferences.getInstance().getCustomUnitHeight()));
+            cmd.setStoredSize(GUIPreferences.getInstance().getCustomUnitWidth(),
+                  GUIPreferences.getInstance().getCustomUnitHeight());
             cmd.refreshOptions();
             cmd.refreshQuirks();
             cmd.refreshPartReps();
@@ -579,8 +643,8 @@ public class LobbyActions {
      * Asks for a name and creates a new top-level force of that name.
      */
     void forceCreateEmpty() {
-        // Ask for a name
-        String name = JOptionPane.showInputDialog(frame(), "Choose a force designation");
+        // Ask for a name, offering ones that suit the side and read well on the radio
+        String name = ForceNameChooser.choose(frame(), game(), localPlayer(), null);
         if ((name == null) || name.isBlank()) {
             return;
         }
@@ -617,8 +681,9 @@ public class LobbyActions {
             LobbyErrors.showOnlyTeam(frame());
             return;
         }
-        // Ask for a name
-        String name = JOptionPane.showInputDialog(frame(), "Choose a force designation");
+        // Ask for a name, offering ones that suit the side and read well on the radio
+        String name = ForceNameChooser.choose(frame(), game(), CollectionUtil.anyOneElement(entities).getOwner(),
+              null);
         if ((name == null) || name.isBlank()) {
             return;
         }
@@ -633,8 +698,8 @@ public class LobbyActions {
         if (parentId == Force.NO_FORCE) {
             return;
         }
-        // Ask for a name
-        String name = JOptionPane.showInputDialog(frame(), "Choose a force designation");
+        // Ask for a name, offering ones that suit the side and read well on the radio
+        String name = ForceNameChooser.choose(frame(), game(), game().getForces().getOwner(parentId), null);
         if ((name == null) || name.isBlank()) {
             return;
         }
@@ -907,8 +972,8 @@ public class LobbyActions {
             LobbyErrors.showCannotConfigEnemies(frame());
             return;
         }
-        // Ask for a name
-        String name = JOptionPane.showInputDialog(frame(), "Choose a force designation");
+        // Ask for a name, offering ones that suit the side and read well on the radio
+        String name = ForceNameChooser.choose(frame(), game(), forces.getOwner(forceId), force.getName());
         if ((name == null) || name.isBlank()) {
             return;
         }

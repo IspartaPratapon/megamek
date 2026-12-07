@@ -37,6 +37,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -53,7 +56,13 @@ import megamek.common.board.Board;
 import megamek.common.board.Coords;
 import megamek.common.equipment.ICarryable;
 import megamek.common.equipment.ObjectiveMarker;
+import megamek.common.event.GameToastEvent;
 import megamek.common.game.Game;
+import megamek.common.options.GameOptions;
+import megamek.common.options.OptionsConstants;
+import megamek.common.units.BipedMek;
+import megamek.common.units.Mek;
+import megamek.server.victory.VictoryPointTracker;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -68,6 +77,7 @@ class ObjectivePlacementHandlerTest {
     @BeforeEach
     void setUp() {
         game = mock(Game.class);
+        when(game.getOptions()).thenReturn(new GameOptions());
         gameManager = mock(TWGameManager.class);
         when(gameManager.getGame()).thenReturn(game);
         handler = new ObjectivePlacementHandler(gameManager);
@@ -161,8 +171,8 @@ class ObjectivePlacementHandlerTest {
         Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
         when(game.getPlayer(0)).thenReturn(alice);
         when(game.getPlayer(1)).thenReturn(bob);
-        ObjectiveMarker aliceMarker = markerFor(alice, null);
-        ObjectiveMarker bobMarker = markerFor(bob, null);
+        ObjectiveMarker aliceMarker = presentAtGameStart(markerFor(alice, null));
+        ObjectiveMarker bobMarker = presentAtGameStart(markerFor(bob, null));
         groundMap.put(new Coords(2, 2), new ArrayList<>(List.of(aliceMarker)));
         groundMap.put(new Coords(7, 7), new ArrayList<>(List.of(bobMarker)));
 
@@ -180,6 +190,7 @@ class ObjectivePlacementHandlerTest {
         ObjectiveMarker orphanedMarker = new ObjectiveMarker();
         orphanedMarker.setName("Objective");
         orphanedMarker.setOwnerId(99);
+        orphanedMarker.setPresentAtGameStart(true);
         groundMap.put(new Coords(3, 3), new ArrayList<>(List.of(orphanedMarker)));
 
         handler.returnObjectivesToLobby();
@@ -201,11 +212,243 @@ class ObjectivePlacementHandlerTest {
         assertTrue(bob.getGroundObjectsToPlace().isEmpty());
     }
 
+    @Test
+    void testResetForgetsWhoHeldEachPoint() {
+        when(game.getPlayer(alice.getId())).thenReturn(alice);
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        ObjectiveMarker marker = presentAtGameStart(markerFor(alice, null));
+        marker.setController(1, ObjectiveMarker.NO_CONTROLLER);
+        groundMap.put(new Coords(2, 2), new ArrayList<>(List.of(marker)));
+
+        handler.returnObjectivesToLobby();
+
+        // a controller carried across the reset survives a lobby save, and the next game then starts
+        // with the zone already held before anyone has stood in it
+        assertEquals(ObjectiveMarker.NO_CONTROLLER, marker.getControllingTeam());
+        assertEquals(ObjectiveMarker.NO_CONTROLLER, marker.getControllingPlayerId());
+    }
+
+    @Test
+    void testResetGivesBackADestroyedPointWhole() {
+        when(game.getPlayer(alice.getId())).thenReturn(alice);
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        ObjectiveMarker marker = presentAtGameStart(markerFor(alice, null));
+        marker.setDestroyed(true);
+        marker.setDestructionProcessed(true);
+        groundMap.put(new Coords(2, 2), new ArrayList<>(List.of(marker)));
+
+        handler.returnObjectivesToLobby();
+
+        assertFalse(marker.isDestroyed(), "the next game starts with the point intact");
+        assertFalse(marker.isDestructionProcessed());
+    }
+
+    @Test
+    void testResetTakesACarriedObjectiveFromItsCarrierBackToTheLobby() {
+        when(game.getPlayer(alice.getId())).thenReturn(alice);
+        installRealGroundObjectMap();
+        ObjectiveMarker flag = presentAtGameStart(markerFor(alice, null));
+        flag.setMobile(true);
+        BipedMek carrier = new BipedMek();
+        carrier.setPosition(new Coords(6, 6));
+        carrier.pickupCarryableObject(flag, Mek.LOC_RIGHT_ARM);
+        when(game.getEntitiesVector()).thenReturn(List.of(carrier));
+
+        handler.returnObjectivesToLobby();
+
+        assertTrue(carrier.getDistinctCarriedObjects().isEmpty(), "the next game must not start with it in hand");
+        assertTrue(alice.getGroundObjectsToPlace().contains(flag));
+        assertEquals(new Coords(6, 6), flag.getLobbyPosition());
+    }
+
+    @Test
+    void testGameStartMarksEveryObjectiveThatAlreadyExists() {
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        boardContainingEverything();
+        ObjectiveMarker scenarioMarker = markerFor(bob, null);
+        groundMap.put(new Coords(3, 3), new ArrayList<>(List.of(scenarioMarker)));
+        ObjectiveMarker designatedMarker = markerFor(alice, new Coords(5, 5));
+        ObjectiveMarker unplacedMarker = markerFor(alice, null);
+        alice.getGroundObjectsToPlace().add(designatedMarker);
+        alice.getGroundObjectsToPlace().add(unplacedMarker);
+
+        handler.placeLobbyObjectives();
+
+        assertTrue(scenarioMarker.isPresentAtGameStart());
+        assertTrue(designatedMarker.isPresentAtGameStart());
+        // still waiting to be placed by hand in the Deploy Minefields phase, but it came with the game
+        assertTrue(unplacedMarker.isPresentAtGameStart());
+    }
+
+    @Test
+    void testTheClientsAreSentTheScenarioPointsAlreadyMarked() {
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        boardContainingEverything();
+        ObjectiveMarker scenarioMarker = markerFor(bob, null);
+        groundMap.put(new Coords(3, 3), new ArrayList<>(List.of(scenarioMarker)));
+        List<Boolean> markedWhenSent = new ArrayList<>();
+        doAnswer(invocation -> {
+            markedWhenSent.add(scenarioMarker.isPresentAtGameStart());
+            return null;
+        }).when(gameManager).sendGroundObjectUpdate();
+
+        handler.placeLobbyObjectives();
+
+        // a Victory Setup Done sends the client's copy of the board back, so an unmarked copy would undo the mark
+        assertEquals(List.of(true), markedWhenSent);
+    }
+
+    @Test
+    void testMarkingAPointStillToPlaceUpdatesThePlayers() {
+        installRealGroundObjectMap();
+        boardContainingEverything();
+        alice.getGroundObjectsToPlace().add(markerFor(alice, null));
+
+        handler.placeLobbyObjectives();
+
+        verify(gameManager).transmitAllPlayerUpdates();
+        verify(gameManager, never()).sendGroundObjectUpdate();
+    }
+
+    @Test
+    void testResetClearsAPointPlacedDuringTheGameAndKeepsTheScenarioPoint() {
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        boardContainingEverything();
+        when(game.getPlayer(0)).thenReturn(alice);
+        when(game.getPlayer(1)).thenReturn(bob);
+        ObjectiveMarker scenarioMarker = markerFor(bob, null);
+        groundMap.put(new Coords(3, 3), new ArrayList<>(List.of(scenarioMarker)));
+        handler.placeLobbyObjectives();
+        // placed afterwards, in the Victory Setup phase
+        ObjectiveMarker victorySetupMarker = markerFor(alice, null);
+        groundMap.put(new Coords(8, 8), new ArrayList<>(List.of(victorySetupMarker)));
+
+        handler.returnObjectivesToLobby();
+
+        assertTrue(bob.getGroundObjectsToPlace().contains(scenarioMarker));
+        assertEquals(new Coords(3, 3), scenarioMarker.getLobbyPosition());
+        assertTrue(alice.getGroundObjectsToPlace().isEmpty());
+    }
+
+    @Test
+    void testAScenarioPointKeepsComingBackAfterRepeatedResets() {
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        boardContainingEverything();
+        when(game.getPlayer(1)).thenReturn(bob);
+        ObjectiveMarker scenarioMarker = markerFor(bob, null);
+        groundMap.put(new Coords(3, 3), new ArrayList<>(List.of(scenarioMarker)));
+        handler.placeLobbyObjectives();
+        handler.returnObjectivesToLobby();
+        // the reset wipes the board; the next start places the returned designation again
+        groundMap.clear();
+        handler.placeLobbyObjectives();
+
+        handler.returnObjectivesToLobby();
+
+        assertTrue(bob.getGroundObjectsToPlace().contains(scenarioMarker));
+        assertEquals(new Coords(3, 3), scenarioMarker.getLobbyPosition());
+    }
+
+    @Test
+    void testScenarioStartingVictoryPointsAreAwardedToEachSide() {
+        HashMap<String, Object> victoryContext = new HashMap<>();
+        when(game.getVictoryContext()).thenReturn(victoryContext);
+        boardContainingEverything();
+        alice.setTeam(2);
+        alice.setStartingVictoryPoints(3);
+        bob.setStartingVictoryPoints(1);
+
+        handler.placeLobbyObjectives();
+
+        VictoryPointTracker tracker = VictoryPointTracker.getTracker(game);
+        assertEquals(3, tracker.getTeamVictoryPoints(2), "a teamed player's points go to the team pool");
+        assertEquals(1, tracker.getPlayerVictoryPoints(bob.getId()), "a solo player scores for themselves");
+    }
+
+    @Test
+    void testNoStartingVictoryPointsAreAwardedWhenTheScenarioSetsNone() {
+        HashMap<String, Object> victoryContext = new HashMap<>();
+        when(game.getVictoryContext()).thenReturn(victoryContext);
+        boardContainingEverything();
+
+        handler.placeLobbyObjectives();
+
+        VictoryPointTracker tracker = VictoryPointTracker.getTracker(game);
+        assertEquals(0, tracker.getPlayerVictoryPoints(alice.getId()));
+        assertEquals(0, tracker.getPlayerVictoryPoints(bob.getId()));
+    }
+
+    @Test
+    void testTheChatWarnsWhenNothingCanEndAnObjectivesGame() {
+        GameOptions options = new GameOptions();
+        options.getOption(OptionsConstants.VICTORY_USE_OBJECTIVES).setValue(true);
+        when(game.getOptions()).thenReturn(options);
+        when(game.scriptedEvents()).thenReturn(List.of());
+        boardContainingEverything();
+
+        handler.placeLobbyObjectives();
+
+        verify(gameManager).sendServerChat(anyString());
+        // the chat line is easy to miss while the board loads, so it is raised as a toast as well
+        verify(gameManager).sendToast(eq(GameToastEvent.Level.WARNING), anyString(), isNull());
+    }
+
+    @Test
+    void testTheChatStaysQuietWhenTheGameHasAnEnder() {
+        GameOptions options = new GameOptions();
+        options.getOption(OptionsConstants.VICTORY_USE_OBJECTIVES).setValue(true);
+        options.getOption(OptionsConstants.VICTORY_USE_GAME_TURN_LIMIT).setValue(true);
+        when(game.getOptions()).thenReturn(options);
+        when(game.scriptedEvents()).thenReturn(List.of());
+        boardContainingEverything();
+
+        handler.placeLobbyObjectives();
+
+        verify(gameManager, never()).sendServerChat(anyString());
+        verify(gameManager, never()).sendToast(any(), anyString(), any());
+    }
+
+    @Test
+    void testTheChatWarnsWhenControlPointsAreOnTheBoardButScoringIsOff() {
+        GameOptions options = new GameOptions();
+        options.getOption(OptionsConstants.VICTORY_USE_OBJECTIVES).setValue(false);
+        when(game.getOptions()).thenReturn(options);
+        Map<Coords, List<ICarryable>> groundMap = installRealGroundObjectMap();
+        groundMap.put(new Coords(3, 3), List.of(markerFor(alice, new Coords(3, 3))));
+        boardContainingEverything();
+
+        handler.placeLobbyObjectives();
+
+        // the flags are drawn and nothing happens: no setup phase, no control, no scoring. Without this
+        // the only sign is one log line, and a whole scenario can be inert without saying so
+        verify(gameManager).sendServerChat(anyString());
+        verify(gameManager).sendToast(eq(GameToastEvent.Level.WARNING), anyString(), isNull());
+    }
+
+    @Test
+    void testNoWarningWhenThereAreNoControlPointsToBeInert() {
+        GameOptions options = new GameOptions();
+        options.getOption(OptionsConstants.VICTORY_USE_OBJECTIVES).setValue(false);
+        when(game.getOptions()).thenReturn(options);
+        installRealGroundObjectMap();
+        boardContainingEverything();
+
+        handler.placeLobbyObjectives();
+
+        verify(gameManager, never()).sendServerChat(anyString());
+        verify(gameManager, never()).sendToast(any(), anyString(), any());
+    }
+
     private ObjectiveMarker markerFor(Player owner, Coords lobbyPosition) {
         ObjectiveMarker marker = new ObjectiveMarker();
         marker.setName("Objective");
         marker.setOwnerId(owner.getId());
         marker.setLobbyPosition(lobbyPosition);
+        return marker;
+    }
+
+    private ObjectiveMarker presentAtGameStart(ObjectiveMarker marker) {
+        marker.setPresentAtGameStart(true);
         return marker;
     }
 

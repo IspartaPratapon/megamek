@@ -56,12 +56,17 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Vector;
 import java.util.function.Predicate;
-import javax.swing.*;
+import javax.swing.JButton;
+import javax.swing.JFileChooser;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JPanel;
+import javax.swing.JTextField;
+import javax.swing.JToggleButton;
 import javax.swing.filechooser.FileFilter;
 import javax.xml.parsers.DocumentBuilder;
 
-import org.apache.commons.text.StringEscapeUtils;
-
+import jakarta.annotation.Nullable;
 import megamek.client.ui.clientGUI.ClientGUI;
 import megamek.client.ui.clientGUI.DialogOptionListener;
 import megamek.client.ui.dialogs.MMDialogs.MMConfirmDialog;
@@ -72,18 +77,19 @@ import megamek.client.ui.settings.SettingsBadge;
 import megamek.client.ui.settings.SettingsIconLegend;
 import megamek.client.ui.util.UIUtil;
 import megamek.common.TechConstants;
-import megamek.common.annotations.Nullable;
 import megamek.common.options.GameOptions;
 import megamek.common.options.IBasicOption;
 import megamek.common.options.IOption;
 import megamek.common.options.IOptionGroup;
 import megamek.common.options.OptionsConstants;
+import megamek.common.rules.core.CoreRulesManager;
 import megamek.common.units.Entity;
 import megamek.common.units.Mek;
 import megamek.common.units.Tank;
 import megamek.common.weapons.bayWeapons.capital.CapitalMissileBayWeapon;
 import megamek.logging.MMLogger;
 import megamek.utilities.xml.MMXMLUtility;
+import org.apache.commons.text.StringEscapeUtils;
 import org.w3c.dom.Document;
 import org.w3c.dom.NodeList;
 
@@ -91,17 +97,7 @@ import org.w3c.dom.NodeList;
 public class GameOptionsDialog extends AbstractButtonDialog implements ActionListener, DialogOptionListener {
     private static final MMLogger LOGGER = MMLogger.create(GameOptionsDialog.class);
     private static final int BUTTON_GAP = 8;
-    private static final Set<String> CORE_RULES_DISABLED_OPTIONS = Set.of(
-          OptionsConstants.BASE_FLAMER_HEAT,
-          OptionsConstants.ADVANCED_COMBAT_TAC_OPS_AMS,
-          OptionsConstants.ADVANCED_COMBAT_TAC_OPS_CHARGE_DAMAGE,
-          OptionsConstants.ADVANCED_GROUND_MOVEMENT_TAC_OPS_WALK_BACKWARDS,
-          OptionsConstants.ADVANCED_COMBAT_TAC_OPS_RETRACTABLE_BLADES,
-          OptionsConstants.ADVANCED_COMBAT_UNJAM_UAC,
-          OptionsConstants.INIT_FRONT_LOAD_INITIATIVE,
-          OptionsConstants.ADVANCED_MINEFIELDS,
-          OptionsConstants.ADVANCED_ALTERNATE_MASC,
-          OptionsConstants.ADVANCED_ALTERNATE_MASC_ENHANCED);
+    private static final Set<String> CORE_RULES_DISABLED_OPTIONS = CoreRulesManager.IGNORED_GAME_OPTIONS;
 
     private ClientGUI clientGui;
     private JFrame frame;
@@ -113,6 +109,9 @@ public class GameOptionsDialog extends AbstractButtonDialog implements ActionLis
      * A map that maps an option to a collection of DialogOptionComponents that can effect the value of this option.
      */
     private Map<String, List<DialogOptionComponentYPanel>> optionComps = new HashMap<>();
+
+    /** Options a scenario has locked; these stay uneditable whatever the dialog's editable state. */
+    private Set<String> lockedOptionNames = Set.of();
 
     private final JPanel panOptions = new JPanel(new BorderLayout());
     private GameOptionsPane gameOptionsPane;
@@ -462,6 +461,8 @@ public class GameOptionsDialog extends AbstractButtonDialog implements ActionLis
             }
             groups.add(new GameOptionsPane.OptionGroup(group.getName(), group.getDisplayableName(), groupComponents));
         }
+        // before the pane is built: it captures each option's help text as it lays the page out
+        applyLockedOptions(optionComps, lockedOptionNames);
         gameOptionsPane = new GameOptionsPane(groups, this::shouldShow, excludedOptionNames);
         panOptions.add(gameOptionsPane, BorderLayout.CENTER);
         synchronizeRuleToggles();
@@ -1142,5 +1143,39 @@ public class GameOptionsDialog extends AbstractButtonDialog implements ActionLis
      */
     public boolean isEditable() {
         return editable;
+    }
+
+    /**
+     * Locks the named options so a player cannot change them here: the scenario wrote them as its mission.
+     * They are shown greyed out with the reason under their help text, and keep the values the scenario gave
+     * them. The set replaces any earlier one and the page is rebuilt, so an empty set unlocks everything.
+     *
+     * @param optionNames The option names to lock
+     */
+    public void lockOptions(Set<String> optionNames) {
+        lockedOptionNames = Set.copyOf(optionNames);
+        refreshOptions();
+    }
+
+    /**
+     * Locks every named option on its component, which then stays disabled through every later editability
+     * pass - the ruleset switch included. Runs before the pane lays the page out, because that is when the
+     * help text (and the lock's reason under it) is captured for the Option Details panel.
+     */
+    static void applyLockedOptions(Map<String, List<DialogOptionComponentYPanel>> optionComponents,
+          Set<String> lockedOptionNames) {
+        String reason = getTextAt(CLIENT_BUNDLE, "GameOptionsDialog.lockedByScenario");
+        for (String optionName : lockedOptionNames) {
+            List<DialogOptionComponentYPanel> components = optionComponents.get(optionName);
+            if (components == null) {
+                LOGGER.warn("[LockedOptions] {} is locked by the scenario but is not shown in this dialog,"
+                      + " so there is nothing to grey out", optionName);
+                continue;
+            }
+            for (DialogOptionComponentYPanel component : components) {
+                component.lockWithNote(reason);
+            }
+            LOGGER.debug("[LockedOptions] {} locked ({} component(s))", optionName, components.size());
+        }
     }
 }

@@ -36,8 +36,8 @@ package megamek.common.weapons.primitive;
 
 import java.io.Serial;
 
-import megamek.common.SourceBookCode;
 import megamek.common.SimpleTechLevel;
+import megamek.common.SourceBookCode;
 import megamek.common.enums.AvailabilityValue;
 import megamek.common.enums.Faction;
 import megamek.common.enums.TechBase;
@@ -82,8 +82,6 @@ public class ISLaserPrimitiveLarge extends LaserWeapon {
         flags = flags.or(F_PROTOTYPE);
         rulesRefs = rulesRefs(SourceBookCode.IO_AE, 112);
         techAdvancement.setTechBase(TechBase.IS)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.F, AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.X)
               .setISAdvancement(2306, DATE_NONE, DATE_NONE, DATE_NONE, DATE_NONE)

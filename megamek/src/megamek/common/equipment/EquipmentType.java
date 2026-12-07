@@ -36,6 +36,7 @@ package megamek.common.equipment;
 import java.util.*;
 import java.util.stream.Collectors;
 
+import jakarta.annotation.Nullable;
 import megamek.common.RangeType;
 import megamek.common.RulesRef;
 import megamek.common.SimpleTechLevel;
@@ -43,9 +44,7 @@ import megamek.common.SourceBookCode;
 import megamek.common.TechAdvancement;
 import megamek.common.TechAdvancement.AdvancementPhase;
 import megamek.common.TechConstants;
-import megamek.common.annotations.Nullable;
 import megamek.common.enums.AvailabilityValue;
-import megamek.common.enums.ChargeLevel;
 import megamek.common.enums.Era;
 import megamek.common.enums.Faction;
 import megamek.common.enums.TechBase;
@@ -208,6 +207,8 @@ public class EquipmentType implements ITechnology {
     // static list of equipment
     protected static Vector<EquipmentType> allTypes;
     protected static Hashtable<String, EquipmentType> lookupHash;
+    /** Lower-case display name to the first type registered with it; built on first use, cleared by addType. */
+    private static volatile Map<String, EquipmentType> displayNameIndex;
     private static Map<String, Set<EquipmentType>> lookupCollisions = new TreeMap<>();
 
     /** Structured sourcebook and page references for this equipment type. */
@@ -354,7 +355,7 @@ public class EquipmentType implements ITechnology {
 
     @Override
     public SimpleTechLevel getStaticTechLevel() {
-        if (null != techAdvancement.getStaticTechLevel()) {
+        if (techAdvancement.getStaticTechLevel() != null){
             return techAdvancement.getStaticTechLevel();
         } else {
             return techAdvancement.guessStaticTechLevel(rulesRefs);
@@ -447,7 +448,7 @@ public class EquipmentType implements ITechnology {
     }
 
     public boolean isExplosive(Mounted<?> mounted, boolean ignoreCharge) {
-        if (null == mounted) {
+        if (mounted == null) {
             return explosive;
         }
 
@@ -468,10 +469,10 @@ public class EquipmentType implements ITechnology {
             }
         }
 
-        // special-case. RACs only explode when jammed
+        // special-case. RACs only explode when jammed, and only under rules that have that explosion
         if ((mounted.getType() instanceof WeaponType) &&
               (((WeaponType) mounted.getType()).getAmmoType() == AmmoType.AmmoTypeEnum.AC_ROTARY)) {
-            if (!mounted.isJammed()) {
+            if (!mounted.isJammed() || !Game.rulesManager.getRulesExplosions().jammedRotaryAutocannonExplodes()) {
                 return false;
             }
         }
@@ -527,14 +528,13 @@ public class EquipmentType implements ITechnology {
                 return true;
             }
         }
-        if ((mounted.getType() instanceof MiscType) &&
-              mounted.getType().hasFlag(MiscType.F_PPC_CAPACITOR) &&
-              !mounted.curMode().equals("Charge")) {
-            return false;
+        // A PPC and its capacitor explode together while the capacitor holds its charge (TO:AUE p.149, Core p.188)
+        if ((mounted.getType() instanceof MiscType) && mounted.getType().hasFlag(MiscType.F_PPC_CAPACITOR)) {
+            return (mounted.getLinked() != null) && mounted.getLinked().holdsCapacitorCharge();
         }
-        
-        if ((mounted.getType() instanceof PPCWeapon) && (mounted.hasChargedCapacitor() == 0)) {
-            return false;
+
+        if (mounted.getType() instanceof PPCWeapon) {
+            return mounted.holdsCapacitorCharge();
         }
 
         // If we're here, then none of the special cases apply, and we should
@@ -875,7 +875,7 @@ public class EquipmentType implements ITechnology {
         if (key == null) {
             return null;
         }
-        if (null == EquipmentType.lookupHash) {
+        if (EquipmentType.lookupHash == null) {
             EquipmentType.initializeTypes();
         }
         String normalizedKey = key.toLowerCase(Locale.ROOT);
@@ -889,12 +889,7 @@ public class EquipmentType implements ITechnology {
         EquipmentType equipmentType = EquipmentType.lookupHash.get(normalizedKey);
         if (equipmentType == null) {
             // Display names are not lookup identities. This fallback is only needed when the caller supplied one.
-            for (EquipmentType type : allTypes) {
-                if (type.getName().equalsIgnoreCase(normalizedKey)) {
-                    equipmentType = type;
-                    break;
-                }
-            }
+            equipmentType = getByDisplayName(normalizedKey);
         }
         if ((equipmentType == null) || (techBase == null)
               || equipmentType.isMixedTech() || equipmentType.getTechBase() == techBase) {
@@ -909,6 +904,37 @@ public class EquipmentType implements ITechnology {
             }
         }
         return equipmentType;
+    }
+
+    /**
+     * Finds the first equipment type, in registration order, whose display name matches. Unit files often contain
+     * names that are not lookup names (empty slots, actuators, display names), so this runs on most misses and must
+     * not scan all equipment types every time.
+     *
+     * @param normalizedKey the name in lower case
+     *
+     * @return the first matching equipment type, or null if no display name matches
+     */
+    private static @Nullable EquipmentType getByDisplayName(String normalizedKey) {
+        Map<String, EquipmentType> index = displayNameIndex;
+        if (index == null) {
+            index = buildDisplayNameIndex();
+        }
+        return index.get(normalizedKey);
+    }
+
+    private static synchronized Map<String, EquipmentType> buildDisplayNameIndex() {
+        Map<String, EquipmentType> index = displayNameIndex;
+        if (index == null) {
+            index = new HashMap<>();
+            for (EquipmentType type : allTypes) {
+                if (type.getName() != null) {
+                    index.putIfAbsent(type.getName().toLowerCase(Locale.ROOT), type);
+                }
+            }
+            displayNameIndex = index;
+        }
+        return index;
     }
 
     /**
@@ -1000,7 +1026,7 @@ public class EquipmentType implements ITechnology {
     }
 
     public static synchronized void initializeTypes() {
-        if (null == EquipmentType.allTypes) {
+        if (EquipmentType.allTypes == null) {
             EquipmentType.allTypes = new Vector<>();
             EquipmentType.lookupHash = new Hashtable<>();
             EquipmentType.lookupCollisions = new TreeMap<>();
@@ -1044,7 +1070,7 @@ public class EquipmentType implements ITechnology {
     }
 
     public static Enumeration<EquipmentType> getAllTypes() {
-        if (null == EquipmentType.allTypes) {
+        if (EquipmentType.allTypes == null) {
             EquipmentType.initializeTypes();
         }
         return EquipmentType.allTypes.elements();
@@ -1061,7 +1087,7 @@ public class EquipmentType implements ITechnology {
     }
 
     protected static void addType(EquipmentType type) {
-        if (null == EquipmentType.allTypes) {
+        if (EquipmentType.allTypes == null) {
             EquipmentType.initializeTypes();
         }
         if (EquipmentType.allTypes.contains(type)) {
@@ -1069,6 +1095,9 @@ public class EquipmentType implements ITechnology {
         }
         EquipmentType.allTypes.addElement(type);
         type.registerLookupNames();
+        synchronized (EquipmentType.class) {
+            displayNameIndex = null;
+        }
     }
 
     public static int getArmorType(EquipmentType et) {
@@ -1142,7 +1171,6 @@ public class EquipmentType implements ITechnology {
                 2439,
                 2505)
           .setApproximate(true, false, false)
-          .setIntroLevel(true)
           .setTechRating(TechRating.D)
           .setAvailability(AvailabilityValue.C,
                 AvailabilityValue.C,
@@ -1158,11 +1186,25 @@ public class EquipmentType implements ITechnology {
         if (at == T_STRUCTURE_STANDARD) {
             return TA_STANDARD_STRUCTURE;
         }
+        if (!isKnownStructureType(at)) {
+            // Battle armor and conventional infantry have no internal structure type. Looking "UNKNOWN" up by name
+            // missed the lookup table and fell through to a scan of every equipment type, on every such unit loaded.
+            return TA_NONE;
+        }
         EquipmentType structure = EquipmentType.getStructureFromName(EquipmentType.getStructureTypeName(at, clan));
         if (structure != null) {
             return structure.getTechAdvancement();
         }
         return TA_NONE;
+    }
+
+    /**
+     * @param structureType a structure type index
+     *
+     * @return {@code true} if the index names a structure type this class has a name for
+     */
+    private static boolean isKnownStructureType(int structureType) {
+        return (structureType >= 0) && (structureType < structureNames.length);
     }
 
     /**
@@ -1322,7 +1364,7 @@ public class EquipmentType implements ITechnology {
         if (this == obj) {
             return true;
         }
-        if ((null == obj) || (getClass() != obj.getClass())) {
+        if ((obj == null) || (getClass() != obj.getClass())) {
             return false;
         }
         final EquipmentType other = (EquipmentType) obj;

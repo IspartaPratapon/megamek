@@ -33,22 +33,22 @@ package megamek.common.rules.totalwarfare;
  */
 
 
+import static megamek.client.ui.clientGUI.calculationReport.CalculationReport.formatForReport;
+
+import java.util.EnumSet;
+
+import jakarta.annotation.Nullable;
 import megamek.client.ui.clientGUI.calculationReport.CalculationReport;
-import megamek.common.annotations.Nullable;
-import megamek.common.battleValue.BVCalculator;
 import megamek.common.enums.GamePhase;
 import megamek.common.equipment.AmmoType;
 import megamek.common.equipment.Mounted;
 import megamek.common.equipment.enums.BombType;
 import megamek.common.rules.RulesGame;
 import megamek.common.units.Entity;
-import megamek.common.units.IBomber;
-
-import java.util.EnumSet;
-
-import static megamek.client.ui.clientGUI.calculationReport.CalculationReport.formatForReport;
 
 public class TWRulesGame extends RulesGame {
+
+    private boolean walkOn = false;
 
     /**
      * Ammo dumping is allowed
@@ -56,13 +56,15 @@ public class TWRulesGame extends RulesGame {
      * @return true if ammo dumping is allowed
      */
     @Override
-    public boolean ammoDumping() { return true; }
+    public boolean ammoDumping() {return true;}
 
 
     /**
      * Is an entity eligible for a phase
+     *
      * @param entity the unit being considered
-     * @param phase what phase it is in
+     * @param phase  what phase it is in
+     *
      * @return is it eligible
      */
     @Override
@@ -74,13 +76,13 @@ public class TWRulesGame extends RulesGame {
     }
 
     /**
-     * Return the number of units to move.
-     * Only do front-loaded init if the option is selected
+     * Return the number of units to move. Only do front-loaded init if the option is selected
      *
-     * @param num_turns array of normal turns
-     * @param index the current index
-     * @param min the minimum value
+     * @param num_turns       array of normal turns
+     * @param index           the current index
+     * @param min             the minimum value
      * @param frontLoadOption true if front load option is enabled
+     *
      * @return the initiative order
      */
     @Override
@@ -90,13 +92,12 @@ public class TWRulesGame extends RulesGame {
     }
 
     /**
-     * TAG can increase BV when Semi-guided or homing arrow IV is present
-     * {@inheritDoc}
+     * TAG can increase BV when Semi-guided or homing arrow IV is present {@inheritDoc}
      */
     @Override
     public double tagBVBump(Entity entity, CalculationReport bvReport, double adjustedBV,
-          long tagCount, boolean hasGuided) {
-
+          long tagCount, boolean onlyRearTag) {
+        double tags = tagCount * (onlyRearTag ? 0.5 : 1);
         for (Entity otherEntity : entity.getGame().getEntitiesVector()) {
             if ((otherEntity.getOwner() == null) || otherEntity.getOwner().isEnemyOf(entity.getOwner())) {
                 continue;
@@ -104,49 +105,48 @@ public class TWRulesGame extends RulesGame {
             for (Mounted<?> mounted : otherEntity.getAmmo()) {
                 AmmoType ammoType = (AmmoType) mounted.getType();
                 EnumSet<AmmoType.Munitions> munitionType = ammoType.getMunitionType();
-                if ((mounted.getUsableShotsLeft() > 0) &&
+                // Mounted Homing bombs are priced as bombs below, as before they are mounted
+                if ((mounted.getUsableShotsLeft() > 0) && !(ammoType instanceof BombType) &&
                       ((munitionType.contains(AmmoType.Munitions.M_SEMIGUIDED)) ||
                             (munitionType.contains(AmmoType.Munitions.M_HOMING)))) {
-                    adjustedBV += mounted.getType().getBV(entity) * tagCount;
+                    adjustedBV += mounted.getType().getBV(entity) * tags;
                     bvReport.addLine("- " + equipmentDescriptor(mounted, entity),
                           "+ " +
-                                tagCount +
+                                formatForReport(tags) +
                                 " x " +
                                 formatForReport(mounted.getType().getBV(entity)) +
                                 " (" +
                                 otherEntity.getShortName() +
                                 ")",
                           "= " + formatForReport(adjustedBV));
-                    hasGuided = true;
                 }
             }
-            if (otherEntity instanceof IBomber asBomber) {
-                BombType bomb = BombType.createBombByType(BombType.BombTypeEnum.HOMING);
-                if (bomb != null) {
-                    int homingCount = asBomber.getBombChoices().getCount(BombType.BombTypeEnum.HOMING);
-                    if (homingCount > 0) {
-                        adjustedBV += bomb.getBV(otherEntity) * homingCount * tagCount;
-                        bvReport.addLine("- " + bomb.getName(),
-                              "+ " +
-                                    tagCount +
-                                    " x " +
-                                    formatForReport(bomb.getBV(otherEntity)) +
-                                    " (" +
-                                    otherEntity.getShortName() +
-                                    ")",
-                              "= " + formatForReport(adjustedBV));
-                        hasGuided = true;
-                    }
-                }
-            }
+            adjustedBV = addHomingBombBV(otherEntity, bvReport, adjustedBV, tags);
         }
         return adjustedBV;
     }
 
     /**
-     * {@inheritDoc}
-     * Allow only if TO Minefields is enabled
+     * {@inheritDoc} Allow only if TO Minefields is enabled
      */
     @Override
-    public boolean allowMinefields(boolean toMinefields) { return toMinefields; }
+    public boolean allowMinefields(boolean toMinefields) {return toMinefields;}
+
+    /**
+     * {@inheritDoc} TW will allow walk-on deployment with the right option
+     */
+    @Override
+    public void setWalkOnDeployment(final boolean walkOn) {
+        this.walkOn = walkOn;
+    }
+
+    /**
+     * {@inheritDoc} Should we allow Walk On Deployment
+     *
+     * @return read the variable and return it (default False)
+     */
+    @Override
+    public boolean isWalkOnDeployment() {
+        return walkOn;
+    }
 }

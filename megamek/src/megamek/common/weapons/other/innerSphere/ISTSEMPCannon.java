@@ -36,8 +36,8 @@ package megamek.common.weapons.other.innerSphere;
 
 import java.io.Serial;
 
-import megamek.common.SourceBookCode;
 import megamek.common.SimpleTechLevel;
+import megamek.common.SourceBookCode;
 import megamek.common.enums.AvailabilityValue;
 import megamek.common.enums.Faction;
 import megamek.common.enums.TechBase;
@@ -60,7 +60,6 @@ public class ISTSEMPCannon extends TSEMPWeapon {
         rulesRefs = rulesRefs(SourceBookCode.IO_AE, 84);
         // Tech Progression tweaked to combine IntOps with TRO Prototypes/3145 NTNU RS
         techAdvancement.setTechBase(TechBase.IS)
-              .setIntroLevel(false).setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.E)
               .setISAdvancement(3085, 3109, DATE_NONE, DATE_NONE, DATE_NONE)

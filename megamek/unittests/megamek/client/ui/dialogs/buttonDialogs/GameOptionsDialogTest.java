@@ -37,8 +37,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.awt.Dimension;
-import java.lang.reflect.InvocationTargetException;
 import java.io.File;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Path;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
@@ -101,6 +101,30 @@ class GameOptionsDialogTest {
         assertEquals((footer.getWidth() - actionButtons.getWidth()) / 2, actionButtons.getX());
         assertTrue(ruleControls.getX() + ruleControls.getWidth() <= footer.getWidth());
         assertTrue(actionButtons.getX() + actionButtons.getWidth() <= footer.getWidth());
+    }
+
+    @Test
+    void aScenarioLockOutlivesTheRulesetSwitch() {
+        // minefields is one of the options the Total Warfare switch re-enables; a scenario that locked it
+        // must still find it greyed out afterwards, while an unlocked TW-only option is re-enabled as before
+        GameOptions options = new GameOptions();
+        Map<String, List<DialogOptionComponentYPanel>> optionComponents = new LinkedHashMap<>();
+        DialogOptionComponentYPanel minefields = component(options.getOption(OptionsConstants.ADVANCED_MINEFIELDS));
+        DialogOptionComponentYPanel alternateMasc = component(
+              options.getOption(OptionsConstants.ADVANCED_ALTERNATE_MASC));
+        optionComponents.put(OptionsConstants.ADVANCED_MINEFIELDS, List.of(minefields));
+        optionComponents.put(OptionsConstants.ADVANCED_ALTERNATE_MASC, List.of(alternateMasc));
+
+        GameOptionsDialog.applyLockedOptions(optionComponents, Set.of(OptionsConstants.ADVANCED_MINEFIELDS));
+        GameOptionsDialog.applyRulesSystemEditability(optionComponents, true, OptionsConstants.RULES_TW);
+        minefields.setEditable(true);
+
+        assertFalse(minefields.getEditable(), "neither the ruleset pass nor a plain setEditable re-enables a lock");
+        assertTrue(minefields.isLockedByScenario());
+        assertTrue(minefields.getSettingsHelpText().contains("scenario"),
+              "the reason sits under the help text, which is what the Option Details panel shows on hover");
+        assertTrue(alternateMasc.getEditable());
+        assertFalse(alternateMasc.isLockedByScenario());
     }
 
     @Test
@@ -173,7 +197,6 @@ class GameOptionsDialogTest {
               OptionsConstants.BASE_FLAMER_HEAT,
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_AMS,
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_CHARGE_DAMAGE,
-              OptionsConstants.ADVANCED_GROUND_MOVEMENT_TAC_OPS_WALK_BACKWARDS,
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_RETRACTABLE_BLADES,
               OptionsConstants.ADVANCED_COMBAT_UNJAM_UAC,
               OptionsConstants.INIT_FRONT_LOAD_INITIATIVE,
@@ -198,6 +221,9 @@ class GameOptionsDialogTest {
         });
         assertEquals(expectedDisabledOptions, disabledOptions);
         assertTrue(optionComponents.get(OptionsConstants.ADVANCED_COMBAT_CASE_PILOT_DAMAGE)
+              .getFirst().getEditable());
+        // Issue #9730: Core Rules use this option for vehicles, so it stays editable under Core
+        assertTrue(optionComponents.get(OptionsConstants.ADVANCED_GROUND_MOVEMENT_TAC_OPS_WALK_BACKWARDS)
               .getFirst().getEditable());
 
         GameOptionsDialog.applyRulesSystemEditability(optionComponents, true, OptionsConstants.RULES_TW);

@@ -41,17 +41,17 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
+import jakarta.annotation.Nullable;
+import megamek.client.ui.Messages;
 import megamek.common.Player;
 import megamek.common.Report;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Coords;
 import megamek.common.equipment.ICarryable;
 import megamek.common.equipment.ObjectiveMarker;
-import megamek.client.ui.Messages;
-import megamek.common.event.GameToastEvent;
 import megamek.common.equipment.ObjectiveScoringScheme;
 import megamek.common.equipment.ObjectiveScoringScheme.HoldCounting;
-import megamek.common.equipment.ObjectiveScoringScheme.SchemePreset;
+import megamek.common.equipment.ObjectiveScoringScheme.ScanPayout;
+import megamek.common.event.GameToastEvent;
 import megamek.common.options.OptionsConstants;
 import megamek.common.units.Entity;
 import megamek.logging.MMLogger;
@@ -69,8 +69,11 @@ import megamek.server.victory.VictoryPointTracker;
  *
  * <P>Scoring (standard control mission, played with four counters, two per side): each End Phase a side receives 1 VP
  * for controlling at least one friendly and at least one enemy objective, and 2 VP for controlling all objectives on
- * the board. Other mission scoring rules (Objective Raid, Sensor Check) resolve in later parts of the Objectives
- * series, as do the objective variants and objective destruction.</P>
+ * the board. A Raid point pays its own controller, every End Phase or once at game end. The other schemes (Hold,
+ * Defend, Capture) carry their own counters, and Scan points are read by the
+ * scan pass. A carried Mobile objective is controlled by its carrier; a destroyed Defend or Capture point counts as
+ * taken by its attacker. Carrying and destruction themselves live in {@link ObjectiveCarryHandler} and
+ * {@link ObjectiveDestructionHandler}.</P>
  *
  * <P>Sides are teams; a player without a team forms its own side.</P>
  */
@@ -78,6 +81,21 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
 
     /** Feature logger for the victory hex/objective diagnostics; enabled via the log4j2.xml VictoryHex block. */
     private static final MMLogger LOGGER = MMLogger.create("megamek.feature.VictoryHex");
+
+    /** "Objective standings at the start of this round:" */
+    private static final int REPORT_STANDINGS_INTRO = 7112;
+
+    /** "<data> has <data> victory point(s)." - one per scoring side, at the top of the standings. */
+    private static final int REPORT_VICTORY_POINT_TOTAL_SO_FAR = 7149;
+
+    /** "<data> at <data> is <data> (<data>)" - one standings line per point. */
+    private static final int REPORT_STANDING_LINE = 7113;
+
+    /** "<data> is <data> (<data>)" - the same line for a point named after its own hex. */
+    private static final int REPORT_STANDING_LINE_NO_POSITION = 7114;
+
+    /** "Victory Conditions" - the heading above the objective block in the End Phase report. */
+    private static final int REPORT_VICTORY_CONDITIONS_HEADER = 7111;
 
     private static final int REPORT_OBJECTIVE_CONTROLLED = 7117;
     private static final int REPORT_OBJECTIVE_UNCONTROLLED = 7118;
@@ -92,6 +110,10 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
     private static final int REPORT_HOLD_STILL_REQUIRED = 7140;
     private static final int REPORT_HOLD_BROKEN = 7141;
     private static final int REPORT_CAPTURE_PUSHED_BACK = 7142;
+    /** "Control point X at Y was destroyed - it counts as taken by Z!" */
+    static final int REPORT_DESTROYED_POINT_TAKEN = 7173;
+    /** "X controls objective Y: +N victory point(s)." - a Raid point paying this End Phase. */
+    static final int REPORT_RAID_POINT_PAID = 7178;
 
     /**
      * A scoring side. Normally this is a team; a player that is not on any team forms its own side.
@@ -102,12 +124,18 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
     record Side(boolean isTeam, int id) {}
 
     /**
-     * An objective marker together with its board position: the key of the game's ground object map.
+     * An objective marker together with its board position: the key of the game's ground object map, or the hex of
+     * the unit carrying it (a Mobile objective).
      *
      * @param position The board position of the marker
      * @param marker   The objective marker
+     * @param carrier  The unit carrying it, or {@code null} when it lies on the ground
      */
-    record PlacedObjective(Coords position, ObjectiveMarker marker) {}
+    record PlacedObjective(Coords position, ObjectiveMarker marker, @Nullable Entity carrier) {
+        PlacedObjective(Coords position, ObjectiveMarker marker) {
+            this(position, marker, null);
+        }
+    }
 
     /**
      * The control resolution of one objective for one End Phase.
@@ -129,6 +157,10 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
      * markers can be placed without opting into objective scoring.
      */
     void resolveObjectives() {
+        // carrying and destruction are physical: a carrier drops its objective, and fire burns a Fragile one,
+        // whether or not objectives score in this game. Both come before control, so this turn's pay sees them
+        new ObjectiveCarryHandler(gameManager).resolveEndPhaseDrops();
+        new ObjectiveDestructionHandler(gameManager).checkFragileObjectivesOnFire();
         List<PlacedObjective> allObjectives = findAllObjectives();
         if (allObjectives.isEmpty()) {
             return;
@@ -144,32 +176,119 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
         List<PlacedObjective> activeObjectives = allObjectives.stream()
               .filter(this::isScorableObjective)
               .toList();
-        if (activeObjectives.isEmpty()) {
+        List<PlacedObjective> destroyedPointsToSettle = new ArrayList<>();
+        for (PlacedObjective objective : allObjectives) {
+            if (isDestroyedPointToSettle(objective)) {
+                destroyedPointsToSettle.add(objective);
+            }
+        }
+        if (activeObjectives.isEmpty() && destroyedPointsToSettle.isEmpty()) {
             LOGGER.debug("[Objective] No scorable objectives - no control resolution");
             return;
         }
 
+        // the objective lines used to run straight on from whatever the End Phase had just reported,
+        // with nothing to say where they began
+        addReport(new Report(REPORT_VICTORY_CONDITIONS_HEADER, Report.PUBLIC));
+
         List<Entity> entities = getGame().getEntitiesVector();
         VictoryPointTracker tracker = VictoryPointTracker.getTracker(getGame());
+        for (PlacedObjective objective : destroyedPointsToSettle) {
+            settleDestroyedPoint(objective, entities, tracker);
+        }
         List<ResolvedObjective> standardObjectives = new ArrayList<>();
         for (PlacedObjective objective : activeObjectives) {
-            Map<Side, Integer> presenceBySide = countEligiblePresence(objective, entities);
-            Side controller = leadingSide(objective, presenceBySide);
-            boolean contested = (controller == null) && !presenceBySide.isEmpty();
+            Side controller;
+            boolean contested = false;
+            boolean isHeldWithoutPresence = false;
+            if (objective.carrier() != null) {
+                // RAW (Mobile Objectives): a Mek carrying an objective automatically controls it
+                controller = sideOfPlayer(objective.carrier().getOwner());
+                LOGGER.debug("[Objective] {} is carried by {} - its side controls it",
+                      objective.marker().generalName(), objective.carrier().getShortName());
+            } else {
+                Map<Side, Integer> presenceBySide = countEligiblePresence(objective, entities);
+                controller = leadingSide(objective, presenceBySide);
+                contested = (controller == null) && !presenceBySide.isEmpty();
+                if (presenceBySide.isEmpty()) {
+                    controller = retainedHolder(objective, controller);
+                    isHeldWithoutPresence = controller != null;
+                }
+            }
             Side owningSide = sideOfPlayerId(objective.marker().getOwnerId());
             storeControllerOnMarker(objective.marker(), controller);
             reportObjectiveControl(objective, controller, contested);
+            // a retained holder keeps the point and goes on scoring for it, but taking a point - the Hold
+            // count, the Capture meter - needs someone standing there: possession is kept, progress is not made
             switch (objective.marker().getScoringScheme().getPreset()) {
                 case STANDARD -> standardObjectives.add(new ResolvedObjective(objective, owningSide, controller));
-                case RAID -> { /* end-scored when the game ends; control is stored above for that */ }
-                case HOLD -> resolveHoldCounter(objective, controller, tracker);
+                // a Raid point paid at game end is scored then, from the control stored above
+                case RAID -> payRaidPointThisEndPhase(objective, controller, tracker);
+                case HOLD -> {
+                    if (isHeldWithoutPresence) {
+                        pauseHoldCounter(objective);
+                    } else {
+                        resolveHoldCounter(objective, controller, tracker);
+                    }
+                }
                 case DEFEND -> resolveDefendCounter(objective, owningSide, entities, tracker);
-                case CAPTURE -> resolveCaptureCounter(objective, controller, owningSide, tracker);
+                case CAPTURE -> {
+                    if (isHeldWithoutPresence) {
+                        LOGGER.debug("[Objective] {} at {}: held without presence - the capture meter stands",
+                              objective.marker().generalName(), objective.position());
+                    } else {
+                        resolveCaptureCounter(objective, controller, owningSide, tracker);
+                    }
+                }
             }
         }
         // the printed-rules pairing scoring runs over the STANDARD points only; the other presets carry
         // their own counters and award their point value when they are decided
         awardStandardControlVictoryPoints(standardObjectives, tracker);
+    }
+
+    /**
+     * Pays a Raid point set to pay every End Phase: its controller this End Phase receives its victory points (Core
+     * p.217, Objective Raid). An uncontrolled point pays nobody. A decoy is exposed instead, as it would now pay, and
+     * one in a carrier's hand is taken from it. A point set to pay at game end is left for the end of the game.
+     */
+    private void payRaidPointThisEndPhase(PlacedObjective objective, @Nullable Side controller,
+          VictoryPointTracker tracker) {
+        ObjectiveMarker marker = objective.marker();
+        if (!marker.getScoringScheme().isRaidPaidEveryEndPhase()) {
+            LOGGER.debug("[Objective] {} at {}: Raid point paid at game end - nothing paid this End Phase",
+                  marker.generalName(), objective.position());
+            return;
+        }
+        if (controller == null) {
+            LOGGER.debug("[Objective] {} at {}: Raid point uncontrolled - nobody is paid this End Phase",
+                  marker.generalName(), objective.position());
+            return;
+        }
+        if (marker.isFalseObjective()) {
+            Entity carrier = objective.carrier();
+            if (carrier != null) {
+                carrier.dropCarriedObject(marker, false);
+                gameManager.entityUpdate(carrier.getId());
+            }
+            new ObjectiveDecoyHandler(gameManager).exposeDecoy(marker, objective.position(),
+                  ObjectiveDecoyHandler.REPORT_DECOY_AT_PAYOUT);
+            return;
+        }
+        int points = marker.getVictoryPointValue();
+        String reason = "Raid: controls " + marker.generalName();
+        if (controller.isTeam()) {
+            tracker.awardToTeam(controller.id(), points, getGame().getCurrentRound(), reason);
+        } else {
+            tracker.awardToPlayer(controller.id(), points, getGame().getCurrentRound(), reason);
+        }
+        Report report = new Report(REPORT_RAID_POINT_PAID, Report.PUBLIC);
+        report.add(displayName(controller));
+        report.add(marker.generalName());
+        report.add(points);
+        addReport(report);
+        LOGGER.debug("[Objective] {} at {}: Raid point pays {} (+{} VP)", marker.generalName(),
+              objective.position(), displayName(controller), points);
     }
 
     /**
@@ -280,6 +399,25 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
     }
 
     /**
+     * Holds a {@code HOLD} point's count where it is for a turn in which its retained holder has nobody in the
+     * zone: the streak is neither advanced nor broken, and resumes when a unit returns.
+     */
+    private void pauseHoldCounter(PlacedObjective objective) {
+        ObjectiveScoringScheme scheme = objective.marker().getScoringScheme();
+        if (scheme.isDecided() || (scheme.bestHeldTurns() == 0)) {
+            return;
+        }
+        LOGGER.debug("[Objective] {} at {}: held without presence - the hold count pauses at {} of {}",
+              objective.marker().generalName(), objective.position(), scheme.bestHeldTurns(),
+              scheme.getThreshold());
+        Report report = new Report(REPORT_HOLD_STILL_REQUIRED, Report.PUBLIC);
+        report.add(objective.marker().generalName());
+        report.add(scheme.bestHeldTurns());
+        report.add(scheme.getThreshold());
+        addReport(report);
+    }
+
+    /**
      * Advances a {@code CAPTURE} point's progress meter: an enemy of the owner controlling the zone adds progress,
      * the owner controlling it pushes every side's progress back (to a minimum of zero), and an uncontrolled turn
      * changes nothing. Reaching the threshold captures the point for that side and awards its value once.
@@ -293,9 +431,10 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
         if (controller.equals(owningSide)) {
             int progressBeforePushback = scheme.bestCaptureProgress();
             scheme.pushBackAllCaptureProgress(scheme.getRatePerTurn());
-            LOGGER.debug("[Objective] {} at {}: the owner holds the point - capture progress pushed back",
-                  objective.marker().generalName(), objective.position());
             if (progressBeforePushback > 0) {
+                LOGGER.debug("[Objective] {} at {}: the owner holds the point - capture progress pushed back "
+                      + "from {} to {}", objective.marker().generalName(), objective.position(),
+                      progressBeforePushback, scheme.bestCaptureProgress());
                 Report report = new Report(REPORT_CAPTURE_PUSHED_BACK, Report.PUBLIC);
                 report.add(displayName(controller));
                 report.add(objective.marker().generalName());
@@ -327,15 +466,120 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
     }
 
     /**
+     * @return {@code true} for a destroyed Defend or Capture point that nobody has taken yet. Those two schemes pay
+     *       only the side attacking the point, so if destruction simply ended them, a defender could deny the attacker
+     *       by wrecking its own point; instead a destroyed one counts as taken by the attacker
+     */
+    private boolean isDestroyedPointToSettle(PlacedObjective objective) {
+        ObjectiveMarker marker = objective.marker();
+        ObjectiveScoringScheme.SchemePreset preset = marker.getScoringScheme().getPreset();
+        boolean isAttackerScheme = (preset == ObjectiveScoringScheme.SchemePreset.DEFEND)
+              || (preset == ObjectiveScoringScheme.SchemePreset.CAPTURE);
+        boolean isUnconfirmedCandidate = marker.isPotential() && !marker.isConfirmed();
+        return marker.isDestroyed() && isAttackerScheme && !isUnconfirmedCandidate
+              && !marker.getScoringScheme().isDecided();
+    }
+
+    /**
+     * Settles a destroyed Defend or Capture point: it counts as taken by the side attacking it (decided by the user
+     * 2026-10-19). The attacker is the enemy of the owner with the most capture progress (Capture) or the most units
+     * in the zone (Defend), or, without a clear leader, the only enemy side in the game. With several enemies and no
+     * leader, nobody takes it yet, and the next End Phase looks again.
+     */
+    private void settleDestroyedPoint(PlacedObjective objective, List<Entity> entities, VictoryPointTracker tracker) {
+        Side owningSide = sideOfPlayerId(objective.marker().getOwnerId());
+        Set<Side> enemySides = enemySidesOf(owningSide);
+        Side taker = leadingAttacker(objective, owningSide, enemySides, entities);
+        if ((taker == null) && (enemySides.size() == 1)) {
+            taker = enemySides.iterator().next();
+        }
+        if (taker == null) {
+            LOGGER.debug("[Objective] {} at {} was destroyed, but no single enemy side leads the attack on it among "
+                  + "{} - nobody takes it yet", objective.marker().generalName(), objective.position(), enemySides);
+            return;
+        }
+        LOGGER.info("[Objective] {} at {} was destroyed - it counts as taken by {}", objective.marker().generalName(),
+              objective.position(), displayName(taker));
+        decidePoint(objective, taker, tracker, REPORT_DESTROYED_POINT_TAKEN);
+    }
+
+    /**
+     * @return the enemy side clearly leading the attack on the point: the most capture progress on a Capture point,
+     *       the most eligible units in the zone of a Defend point; {@code null} when nobody leads
+     */
+    private @Nullable Side leadingAttacker(PlacedObjective objective, @Nullable Side owningSide, Set<Side> enemySides,
+          List<Entity> entities) {
+        ObjectiveScoringScheme scheme = objective.marker().getScoringScheme();
+        Map<Side, Integer> leadBySide = new HashMap<>();
+        if (scheme.getPreset() == ObjectiveScoringScheme.SchemePreset.CAPTURE) {
+            for (Side side : enemySides) {
+                int progress = scheme.getCaptureProgress(side.isTeam() ? side.id() : ObjectiveScoringScheme.NO_SIDE,
+                      side.isTeam() ? ObjectiveScoringScheme.NO_SIDE : side.id());
+                if (progress > 0) {
+                    leadBySide.put(side, progress);
+                }
+            }
+        } else {
+            leadBySide.putAll(countEligiblePresence(objective, entities));
+            if (owningSide != null) {
+                leadBySide.remove(owningSide);
+            }
+        }
+        return uniqueLeader(leadBySide);
+    }
+
+    /** @return the side with the strictly highest value, or {@code null} when the map is empty or the top is tied */
+    private static @Nullable Side uniqueLeader(Map<Side, Integer> valueBySide) {
+        Side leader = null;
+        int highestValue = 0;
+        boolean isTied = false;
+        for (Map.Entry<Side, Integer> valueEntry : valueBySide.entrySet()) {
+            if (valueEntry.getValue() > highestValue) {
+                leader = valueEntry.getKey();
+                highestValue = valueEntry.getValue();
+                isTied = false;
+            } else if (valueEntry.getValue() == highestValue) {
+                isTied = true;
+            }
+        }
+        return isTied ? null : leader;
+    }
+
+    /** @return every side in the game other than the given one; observers and game masters are not sides */
+    private Set<Side> enemySidesOf(@Nullable Side owningSide) {
+        Set<Side> enemySides = new LinkedHashSet<>();
+        for (Player player : getGame().getPlayersList()) {
+            if (player.isObserver() || player.isGameMaster()) {
+                continue;
+            }
+            Side side = sideOfPlayer(player);
+            if ((side != null) && !side.equals(owningSide)) {
+                enemySides.add(side);
+            }
+        }
+        return enemySides;
+    }
+
+    /**
      * Marks a counter-driven point decided by the given side, awards the point's victory point value to it once,
      * and reports the state change.
      */
     private void decidePoint(PlacedObjective objective, Side decidingSide, VictoryPointTracker tracker,
           int reportId) {
+        if (objective.marker().isFalseObjective()) {
+            // the moment a decoy would pay is the moment it is exposed: nobody scores, and it does not count as a
+            // decided point, so sudden death does not end the game on a decoy
+            LOGGER.info("[Objective] {} would be decided by {}, but it is a decoy", objective.marker().generalName(),
+                  displayName(decidingSide));
+            new ObjectiveDecoyHandler(gameManager).exposeDecoy(objective.marker(), objective.position(),
+                  ObjectiveDecoyHandler.REPORT_DECOY_AT_PAYOUT);
+            return;
+        }
         ObjectiveScoringScheme scheme = objective.marker().getScoringScheme();
         scheme.setSecuredBy(decidingSide.isTeam() ? decidingSide.id() : ObjectiveScoringScheme.NO_SIDE,
               decidingSide.isTeam() ? ObjectiveScoringScheme.NO_SIDE : decidingSide.id());
         int points = objective.marker().getVictoryPointValue();
+        tracker.setPointDecided();
         if (!scheme.isVictoryPointsAwarded()) {
             scheme.setVictoryPointsAwarded(true);
             if (decidingSide.isTeam()) {
@@ -385,16 +629,16 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
         if (marker.isDestroyed()) {
             return false;
         }
+        if (marker.getScoringScheme().getPreset() == ObjectiveScoringScheme.SchemePreset.SCAN) {
+            // read, not held: the scan pass scores it, and there is no zone to resolve control over
+            return false;
+        }
         if (marker.isPotential() && !marker.isConfirmed()) {
             LOGGER.debug("[Objective] {} at {} is an unconfirmed objective candidate - it cannot score until "
                   + "confirmed by a scan", marker.generalName(), objective.position());
             return false;
         }
-        if (marker.isFalseObjective()) {
-            LOGGER.debug("[Objective] {} at {} is flagged as a False Objective, but the variant is not used with "
-                        + "a running VP score - the flag has no effect",
-                  marker.generalName(), objective.position());
-        }
+        // a decoy (a False objective) is resolved like any other point, so it looks real until it would pay
         return true;
     }
 
@@ -412,7 +656,8 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
             return;
         }
         for (PlacedObjective objective : findAllObjectives()) {
-            if (objective.marker().isDestroyed()) {
+            // a carried objective has no zone to walk into: its carrier controls it
+            if (objective.marker().isDestroyed() || (objective.carrier() != null)) {
                 continue;
             }
             int radius = objective.marker().getControlRadius();
@@ -429,13 +674,23 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
         }
     }
 
-    /** @return All objective markers placed on the ground, including destroyed ones, with their map positions */
+    /**
+     * @return All objective markers, including destroyed ones: those on the ground with their map positions, and
+     *       carried Mobile objectives at their carrier's position
+     */
     private List<PlacedObjective> findAllObjectives() {
         List<PlacedObjective> objectives = new ArrayList<>();
         for (Map.Entry<Coords, List<ICarryable>> groundObjectEntry : getGame().getGroundObjects().entrySet()) {
             for (ICarryable groundObject : groundObjectEntry.getValue()) {
                 if (groundObject instanceof ObjectiveMarker marker) {
                     objectives.add(new PlacedObjective(groundObjectEntry.getKey(), marker));
+                }
+            }
+        }
+        for (Entity carrier : getGame().getEntitiesVector()) {
+            for (ICarryable carriedObject : carrier.getDistinctCarriedObjects()) {
+                if ((carriedObject instanceof ObjectiveMarker marker) && (carrier.getPosition() != null)) {
+                    objectives.add(new PlacedObjective(carrier.getPosition(), marker, carrier));
                 }
             }
         }
@@ -566,43 +821,94 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
             }
         }
         if (controllers.isEmpty()) {
-            LOGGER.debug("[Objective] No objective is controlled this round - no victory points awarded");
+            LOGGER.debug("[Objective] No Standard-scheme objective is controlled this round - no pairing "
+                  + "victory points awarded. Points using another scheme score through their own counter "
+                  + "and are not part of this pass");
             return;
         }
 
-        int totalObjectives = resolvedObjectives.size();
+        List<ResolvedObjective> realObjectives = new ArrayList<>();
+        for (ResolvedObjective resolvedObjective : resolvedObjectives) {
+            if (!resolvedObjective.placed().marker().isFalseObjective()) {
+                realObjectives.add(resolvedObjective);
+            }
+        }
         for (Side side : controllers) {
-            int controlledFriendly = 0;
-            int controlledEnemy = 0;
-            for (ResolvedObjective resolvedObjective : resolvedObjectives) {
-                if (!side.equals(resolvedObjective.controller())) {
-                    continue;
-                }
-                // An objective with an unknown owner is not friendly to anyone and counts as enemy
-                if (side.equals(resolvedObjective.owningSide())) {
-                    controlledFriendly++;
-                } else {
-                    controlledEnemy++;
-                }
+            PairingScore asSeen = pairingScore(side, resolvedObjectives);
+            PairingScore truth = pairingScore(side, realObjectives);
+            // a decoy looks real until it would pay. If counting the decoys gives this side more than the real
+            // points alone, the decoys it holds are what would pay, so they are exposed and the real score
+            // stands. A decoy that only costs points, such as one that keeps a side from holding every point,
+            // stays hidden, as a real point would have cost the same
+            if (asSeen.points() > truth.points()) {
+                exposeDecoysHeldBy(side, resolvedObjectives);
             }
-
-            int points = 0;
-            String reason = "";
-            if ((controlledFriendly + controlledEnemy == totalObjectives) && (totalObjectives > 1)) {
-                points = 2;
-                reason = "controls all " + totalObjectives + " objectives";
-            } else if ((controlledFriendly >= 1) && (controlledEnemy >= 1)) {
-                points = 1;
-                reason = "controls " + controlledFriendly + " friendly and " + controlledEnemy
-                      + " enemy objective(s)";
-            }
-
-            if (points > 0) {
-                awardVictoryPoints(side, points, reason, tracker);
+            PairingScore awarded = (asSeen.points() > truth.points()) ? truth : asSeen;
+            if (awarded.points() > 0) {
+                awardVictoryPoints(side, awarded.points(), awarded.reason(), tracker);
             } else {
-                LOGGER.debug("[Objective] {} controls friendly: {}, enemy: {} objective(s) - standard control "
-                            + "scoring requires at least one of each, no victory points awarded",
-                      displayName(side), controlledFriendly, controlledEnemy);
+                LOGGER.debug("[Objective] {} - standard control scoring requires at least one friendly and one "
+                      + "enemy objective, no victory points awarded", displayName(side));
+            }
+        }
+    }
+
+    /**
+     * One side's standard pairing score over a set of points.
+     *
+     * @param points the victory points, 0, 1 or 2
+     * @param reason why, for the tally's history
+     */
+    private record PairingScore(int points, String reason) {}
+
+    /**
+     * @param side       the scoring side
+     * @param objectives the Standard points to count
+     *
+     * @return 2 for holding every point (with more than one), 1 for holding at least one friendly and one enemy
+     *       point, 0 otherwise
+     */
+    private static PairingScore pairingScore(Side side, List<ResolvedObjective> objectives) {
+        int controlledFriendly = 0;
+        int controlledEnemy = 0;
+        for (ResolvedObjective resolvedObjective : objectives) {
+            if (!side.equals(resolvedObjective.controller())) {
+                continue;
+            }
+            // An objective with an unknown owner is not friendly to anyone and counts as enemy
+            if (side.equals(resolvedObjective.owningSide())) {
+                controlledFriendly++;
+            } else {
+                controlledEnemy++;
+            }
+        }
+        int totalObjectives = objectives.size();
+        boolean holdsEveryPoint = (controlledFriendly + controlledEnemy == totalObjectives) && (totalObjectives > 1);
+        if (holdsEveryPoint) {
+            return new PairingScore(2, "controls all " + totalObjectives + " objectives");
+        }
+        if ((controlledFriendly >= 1) && (controlledEnemy >= 1)) {
+            return new PairingScore(1, "controls " + controlledFriendly + " friendly and " + controlledEnemy
+                  + " enemy objective(s)");
+        }
+        return new PairingScore(0, "");
+    }
+
+    /**
+     * Exposes every decoy the side holds among the Standard points, because counting them would have paid it.
+     *
+     * @param side       the side that would have scored from them
+     * @param objectives this End Phase's resolved Standard points
+     */
+    private void exposeDecoysHeldBy(Side side, List<ResolvedObjective> objectives) {
+        for (ResolvedObjective resolvedObjective : objectives) {
+            PlacedObjective placed = resolvedObjective.placed();
+            boolean isHeldDecoy = placed.marker().isFalseObjective() && side.equals(resolvedObjective.controller());
+            if (isHeldDecoy) {
+                LOGGER.info("[Objective] {} would score for {} from {}, but it is a decoy", displayName(side),
+                      placed.marker().generalName(), placed.position());
+                new ObjectiveDecoyHandler(gameManager).exposeDecoy(placed.marker(), placed.position(),
+                      ObjectiveDecoyHandler.REPORT_DECOY_AT_PAYOUT);
             }
         }
     }
@@ -623,11 +929,46 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
 
 
     /**
+     * The side an empty zone still belongs to. A point set to keep control when empty stays with whoever
+     * last held it, and that holder goes on scoring for it - which is what lets a mission field more control
+     * points than either side has units to garrison, and lets a point begin the game already held. Any other
+     * point, or one nobody has held yet, is nobody's. Keeping is not taking: the counters that decide a
+     * point wait for a unit to be present again.
+     *
+     * @param objective         The empty point
+     * @param presentController The controller the units present decided, {@code null} for an empty zone
+     *
+     * @return The retained holder, or {@code presentController} when the point does not retain control
+     */
+    private @Nullable Side retainedHolder(PlacedObjective objective, @Nullable Side presentController) {
+        ObjectiveMarker marker = objective.marker();
+        if (!marker.getScoringScheme().retainsControlWhenEmpty()) {
+            return presentController;
+        }
+        Side holder = null;
+        if (marker.getControllingTeam() != ObjectiveMarker.NO_CONTROLLER) {
+            holder = new Side(true, marker.getControllingTeam());
+        } else if (marker.getControllingPlayerId() != ObjectiveMarker.NO_CONTROLLER) {
+            holder = new Side(false, marker.getControllingPlayerId());
+        }
+        if (holder == null) {
+            LOGGER.debug("[Objective] {} is empty and keeps control when empty, but nobody has held it yet",
+                  objective.position().getBoardNum());
+            return presentController;
+        }
+        LOGGER.debug("[Objective] {} is empty but stays with {} - it keeps control when empty",
+              objective.position().getBoardNum(), displayName(holder));
+        return holder;
+    }
+
+    /**
      * Records the resolved controller on the marker itself, so state-based victory triggers
      * (objective control conditions) can read it without re-running the control algorithm.
      */
     private void storeControllerOnMarker(ObjectiveMarker marker, @Nullable Side controller) {
         if (controller == null) {
+            // an empty retained zone never reaches here with null, retainedHolder() has already named its
+            // holder; so null means nobody controls it, a contested tie included, and the point goes neutral
             marker.setController(ObjectiveMarker.NO_CONTROLLER, ObjectiveMarker.NO_CONTROLLER);
         } else if (controller.isTeam()) {
             marker.setController(controller.id(), ObjectiveMarker.NO_CONTROLLER);
@@ -696,5 +1037,166 @@ class ObjectiveResolutionHandler extends AbstractTWRuleHandler {
         }
         Player player = getGame().getPlayer(side.id());
         return (player == null) ? "Player " + side.id() : player.getName();
+    }
+
+    /**
+     * Reports every control point's standing at the start of a round: who holds it, and how far along its
+     * counter is. The End Phase already reports each change as it happens, but a player deciding where to
+     * move wants the picture before they commit, not after.
+     */
+    void reportObjectiveStandings() {
+        if (!getGame().getOptions().booleanOption(OptionsConstants.VICTORY_USE_OBJECTIVES)) {
+            return;
+        }
+        List<PlacedObjective> objectives = findAllObjectives();
+        boolean isSensorCheckMission = getGame().getOptions().booleanOption(OptionsConstants.VICTORY_USE_SENSOR_CHECK);
+        if (objectives.isEmpty() && !isSensorCheckMission) {
+            return;
+        }
+        addReport(new Report(REPORT_VICTORY_CONDITIONS_HEADER, Report.PUBLIC));
+        reportVictoryPointTotals();
+        new ObjectiveScanHandler(gameManager).reportReadingsCarried();
+        if (objectives.isEmpty()) {
+            return;
+        }
+        addReport(new Report(REPORT_STANDINGS_INTRO, Report.PUBLIC));
+        for (PlacedObjective objective : objectives) {
+            ObjectiveMarker marker = objective.marker();
+            // an unnamed point is called after its own hex, so naming the position again reads as
+            // "Objective 0810 at 0810"; a point the scenario named still wants to say where it is
+            String boardNumber = objective.position().getBoardNum();
+            boolean nameAlreadySaysWhere = marker.generalName().contains(boardNumber);
+            Report report = new Report(nameAlreadySaysWhere
+                  ? REPORT_STANDING_LINE_NO_POSITION
+                  : REPORT_STANDING_LINE, Report.PUBLIC);
+            report.indent();
+            report.add(marker.generalName());
+            if (!nameAlreadySaysWhere) {
+                report.add(boardNumber);
+            }
+            report.add(standingHolder(objective));
+            report.add(standingProgress(marker));
+            addReport(report);
+        }
+    }
+
+    /**
+     * @param objective the objective to describe
+     *
+     * @return who holds this point right now, in words a player reads rather than an id
+     */
+    private String standingHolder(PlacedObjective objective) {
+        ObjectiveMarker marker = objective.marker();
+        if (objective.carrier() != null) {
+            return Messages.getString("VictoryHex.standing.carried", objective.carrier().getDisplayName());
+        }
+        ObjectiveScoringScheme scheme = marker.getScoringScheme();
+        boolean isScanPoint = scheme.getPreset() == ObjectiveScoringScheme.SchemePreset.SCAN;
+        if (scheme.isDecided()) {
+            int securedTeam = scheme.getSecuredTeam();
+            int securedPlayer = scheme.getSecuredPlayerId();
+            String securedBy = (securedTeam != ObjectiveScoringScheme.NO_SIDE)
+                  ? teamDisplayName(securedTeam)
+                  : playerName(securedPlayer);
+            return isScanPoint
+                  ? Messages.getString(scannedKeyFor(scheme.getScanPayout()), securedBy)
+                  : Messages.getString("VictoryHex.standing.secured", securedBy);
+        }
+        if (marker.isDestroyed()) {
+            return Messages.getString("VictoryHex.standing.destroyed");
+        }
+        if (isScanPoint) {
+            // A scan point is read, not held: who is standing in it says nothing about it. Only a point that
+            // has to be carried home can be waiting on a trip home; the other payouts are simply unread.
+            return Messages.getString(scheme.getScanPayout() == ScanPayout.ON_EXIT
+                  ? "VictoryHex.standing.notReportedHome"
+                  : "VictoryHex.standing.notScanned");
+        }
+        if (marker.getControllingTeam() != ObjectiveMarker.NO_CONTROLLER) {
+            return Messages.getString("VictoryHex.standing.held", teamDisplayName(marker.getControllingTeam()));
+        }
+        if (marker.getControllingPlayerId() != ObjectiveMarker.NO_CONTROLLER) {
+            return Messages.getString("VictoryHex.standing.held", playerName(marker.getControllingPlayerId()));
+        }
+        return Messages.getString("VictoryHex.standing.uncontrolled");
+    }
+
+    /**
+     * A scan point that has been decided says so in the terms of its own payout. Saying it was reported home
+     * reads as nonsense on a point that paid the moment it was read and asked nobody to carry anything.
+     *
+     * @param payout when this point pays
+     *
+     * @return the message key for the decided line
+     */
+    private static String scannedKeyFor(ScanPayout payout) {
+        return switch (payout) {
+            case ON_SCAN -> "VictoryHex.standing.scanned";
+            case ON_SCAN_UNTIL_LOST -> "VictoryHex.standing.scannedWhileScoutLives";
+            case ON_EXIT -> "VictoryHex.standing.scannedAndHome";
+        };
+    }
+
+    /**
+     * @param marker the objective marker to describe
+     *
+     * @return the counter reading for schemes that have one, or a dash for those that do not
+     */
+    private String standingProgress(ObjectiveMarker marker) {
+        String progress = marker.getScoringScheme().progressLabel();
+        return (progress == null) ? "-" : progress;
+    }
+
+    /**
+     * @param playerId a player id
+     *
+     * @return that player's name, or a readable placeholder when this client does not know them
+     */
+    private String playerName(int playerId) {
+        Player player = getGame().getPlayer(playerId);
+        return (player == null) ? "Player " + playerId : player.getName();
+    }
+
+    /**
+     * Reports every scoring side's running victory point total at the start of the round. Until this,
+     * the total appeared nowhere during play - only in the end-of-game report - so a player could not
+     * tell whether they were ahead, and a scenario's starting points were invisible until the game was
+     * over. Sides with nothing scored yet are not listed.
+     */
+    private void reportVictoryPointTotals() {
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(getGame().getVictoryContext());
+        if ((tracker == null) || !tracker.hasAnyScore()) {
+            return;
+        }
+        for (int teamId : tracker.getScoringTeams()) {
+            Report report = new Report(REPORT_VICTORY_POINT_TOTAL_SO_FAR, Report.PUBLIC);
+            report.indent();
+            report.add(teamDisplayName(teamId));
+            report.add(tracker.getTeamVictoryPoints(teamId));
+            addReport(report);
+        }
+        for (int playerId : tracker.getScoringPlayers()) {
+            Report report = new Report(REPORT_VICTORY_POINT_TOTAL_SO_FAR, Report.PUBLIC);
+            report.indent();
+            report.add(playerName(playerId));
+            report.add(tracker.getPlayerVictoryPoints(playerId));
+            addReport(report);
+        }
+    }
+
+    /**
+     * @param teamId a team id
+     *
+     * @return the team's members by name, e.g. "Defenders" or "Alice, Bob" - teams have no names of their
+     *       own, and "Team 1" tells a player nothing about whose points these are
+     */
+    private String teamDisplayName(int teamId) {
+        List<String> members = new ArrayList<>();
+        for (Player player : getGame().getPlayersList()) {
+            if ((player.getTeam() == teamId) && !player.isObserver()) {
+                members.add(player.getName());
+            }
+        }
+        return members.isEmpty() ? "Team " + teamId : String.join(", ", members);
     }
 }

@@ -52,6 +52,7 @@ import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.KeyStroke;
 
+import jakarta.annotation.Nullable;
 import megamek.client.event.MekDisplayEvent;
 import megamek.client.event.MekDisplayListener;
 import megamek.client.ui.Messages;
@@ -69,7 +70,6 @@ import megamek.client.ui.widget.picmap.LocationSelectListener;
 import megamek.client.ui.widget.picmap.PMUtil;
 import megamek.client.ui.widget.picmap.PicMap;
 import megamek.common.Configuration;
-import megamek.common.annotations.Nullable;
 import megamek.common.units.Entity;
 import megamek.common.util.fileUtils.MegaMekFile;
 import megamek.logging.MMLogger;
@@ -620,5 +620,13 @@ public class UnitDisplayPanel extends JPanel implements LocationSelectListener {
     @Nullable
     public ClientGUI getClientGUI() {
         return clientgui;
+    }
+
+    /**
+     * Releases the listeners this display's panels hold on application-wide objects. Call it when the display's
+     * owner is torn down, or the display and its game stay in memory (issue #9789).
+     */
+    public void dispose() {
+        wPan.dispose();
     }
 }

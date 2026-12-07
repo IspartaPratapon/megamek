@@ -37,11 +37,12 @@ package megamek.common.weapons.handlers;
 import java.io.Serial;
 import java.util.Vector;
 
-import megamek.common.HitData;
+import jakarta.annotation.Nullable;
 import megamek.common.Report;
 import megamek.common.ToHitData;
 import megamek.common.actions.WeaponAttackAction;
 import megamek.common.compute.ComputeSideTable;
+import megamek.common.enums.HitDamageType;
 import megamek.common.equipment.EquipmentMode;
 import megamek.common.game.Game;
 import megamek.common.loaders.EntityLoadingException;
@@ -67,7 +68,7 @@ public class VehicleFlamerHandler extends AmmoWeaponHandler {
     public VehicleFlamerHandler(ToHitData toHit, WeaponAttackAction waa, Game g, TWGameManager m)
           throws EntityLoadingException {
         super(toHit, waa, g, m);
-        generalDamageType = HitData.DAMAGE_ENERGY;
+        generalDamageType = HitDamageType.DAMAGE_HEAT;
     }
 
     /*
@@ -98,11 +99,8 @@ public class VehicleFlamerHandler extends AmmoWeaponHandler {
             if (hit != null) {
                 hit.setHeatWeapon(true);
             }
+            // A flamer that also heats does so as the hit strikes, before its damage (see applyHeatOnStrike)
             super.handleEntityDamage(entityTarget, vPhaseReport, bldg, hits, nCluster, bldgAbsorbs);
-
-            if (Game.rulesManager.getRulesWeapons().flamerHeatAndDamage(bmmFlamerDamage) && entityTarget.tracksHeat()) {
-                FlamerHandlerHelper.doHeatDamage(entityTarget, vPhaseReport, weaponType, subjectId, hit);
-            }
         } else if (flamerDoesHeatOnlyDamage) {
             hit = entityTarget.rollHitLocation(toHit.getHitTable(),
                   toHit.getSideTable(), weaponAttackAction.getAimedLocation(),
@@ -125,6 +123,11 @@ public class VehicleFlamerHandler extends AmmoWeaponHandler {
 
             FlamerHandlerHelper.doHeatDamage(entityTarget, vPhaseReport, weaponType, subjectId, hit);
         }
+    }
+
+    @Override
+    protected @Nullable Report applyHeatOnStrike(Entity entityTarget, int damageThatStrikes) {
+        return FlamerHandlerHelper.heatWithDamage(game, entityTarget, weaponType, subjectId, hit);
     }
 
 

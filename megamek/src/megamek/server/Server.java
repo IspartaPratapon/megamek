@@ -44,6 +44,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
@@ -59,13 +60,14 @@ import java.util.function.Consumer;
 import java.util.zip.GZIPInputStream;
 
 import com.thoughtworks.xstream.XStream;
+import jakarta.annotation.Nullable;
 import megamek.MMConstants;
 import megamek.SuiteConstants;
 import megamek.Version;
+import megamek.client.ui.Messages;
 import megamek.client.ui.util.PlayerColour;
 import megamek.codeUtilities.StringUtility;
 import megamek.common.Player;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Board;
 import megamek.common.commandLine.AbstractCommandLineParser.ParseException;
 import megamek.common.equipment.Minefield;
@@ -89,6 +91,8 @@ import megamek.common.util.EmailService;
 import megamek.common.util.SerializationHelper;
 import megamek.logging.MMLogger;
 import megamek.server.commands.ServerCommand;
+import megamek.server.status.ServerStatus;
+import megamek.server.status.ServerStatusService;
 
 /**
  * @author Ben Mazur
@@ -138,7 +142,7 @@ public class Server implements Runnable {
     }
 
     private class PacketPump implements Runnable {
-        boolean shouldStop;
+        volatile boolean shouldStop;
 
         PacketPump() {
             shouldStop = false;
@@ -151,19 +155,25 @@ public class Server implements Runnable {
         @Override
         public void run() {
             while (!shouldStop) {
-                while (!packetQueue.isEmpty()) {
-                    ReceivedPacket rp = packetQueue.poll();
+                ReceivedPacket rp;
+                // Checking for packets and waiting for them under one lock: a packet queued between an unlocked check
+                // and the wait was left unhandled until the next one came, and a game of bots only, whose last Done
+                // of a phase is the only packet due, waited for it forever
+                synchronized (packetQueue) {
+                    while (packetQueue.isEmpty() && !shouldStop) {
+                        try {
+                            packetQueue.wait();
+                        } catch (InterruptedException ignored) {
+                            // If we are interrupted, just keep going, generally this happens after we are signalled
+                            // to stop.
+                        }
+                    }
+                    rp = packetQueue.poll();
+                }
+                if (rp != null) {
                     synchronized (serverLock) {
                         handle(rp.getConnectionId(), rp.getPacket());
                     }
-                }
-
-                try {
-                    synchronized (packetQueue) {
-                        packetQueue.wait();
-                    }
-                } catch (InterruptedException ignored) {
-                    // If we are interrupted, just keep going, generally this happens after we are signalled to stop.
                 }
             }
         }
@@ -201,6 +211,9 @@ public class Server implements Runnable {
 
     private Timer serverBrowserUpdateTimer = null;
 
+    /** The {@code -statusport} web service; {@code null} unless a dedicated server asked for it. */
+    private volatile @Nullable ServerStatusService statusService = null;
+
     /**
      * Used to ensure only one thread at a time is accessing this particular instance of the server.
      */
@@ -227,10 +240,9 @@ public class Server implements Runnable {
 
     public static final int SERVER_CONN = Integer.MIN_VALUE;
 
-    private final ConnectionListener connectionListener = new ConnectionListener() {
+    private final PacketPauseGate pauseGate = new PacketPauseGate();
 
-        private boolean isPaused = false;
-        private final List<ReceivedPacket> pausedWaitingList = new ArrayList<>();
+    private final ConnectionListener connectionListener = new ConnectionListener() {
 
         /**
          * Called when it is sensed that a connection has terminated.
@@ -255,7 +267,7 @@ public class Server implements Runnable {
 
             // if there's a player for this connection, remove it too
             Player player = getPlayer(conn.getId());
-            if (null != player) {
+            if (player != null) {
                 Server.this.disconnected(player);
             }
         }
@@ -276,28 +288,24 @@ public class Server implements Runnable {
                     handle(rp.getConnectionId(), rp.getPacket());
                     break;
                 case PAUSE:
-                    if (!isPaused) {
+                    if (pauseGate.pause()) {
                         LOGGER.info("Pause packet received - pausing packet handling");
                         sendServerChat("Game is paused.");
                     }
-                    isPaused = true;
                     break;
                 case UNPAUSE:
-                    if (isPaused) {
+                    if (pauseGate.isPaused()) {
                         LOGGER.info("Unpause packet received - resuming packet handling");
                         sendServerChat("Game is resumed.");
                     }
-                    isPaused = false;
+                    List<ReceivedPacket> releasedPackets = pauseGate.unpause();
                     synchronized (packetQueue) {
-                        packetQueue.addAll(pausedWaitingList);
+                        packetQueue.addAll(releasedPackets);
                         packetQueue.notifyAll();
                     }
-                    pausedWaitingList.clear();
                     break;
                 default:
-                    if (isPaused) {
-                        pausedWaitingList.add(rp);
-                    } else {
+                    if (!pauseGate.holdIfPaused(rp)) {
                         synchronized (packetQueue) {
                             packetQueue.add(rp);
                             packetQueue.notifyAll();
@@ -494,6 +502,28 @@ public class Server implements Runnable {
     }
 
     /**
+     * Starts the status web service ({@code GET /status}) that reports whether anyone is playing. Used by a dedicated
+     * server started with {@code -statusport}; it stops when the server dies.
+     *
+     * @param address where to listen, from {@link ServerStatusService#parseAddress(String)}
+     *
+     * @throws IOException if the address can't be bound
+     */
+    public void startStatusService(InetSocketAddress address) throws IOException {
+        if (statusService != null) {
+            statusService.stop();
+        }
+        statusService = ServerStatusService.start(address, this::getStatus);
+    }
+
+    /**
+     * @return a snapshot of what this server is doing right now, with counts only and no player names
+     */
+    public ServerStatus getStatus() {
+        return ServerStatus.of(getGame(), connections.size(), isPassworded(), SuiteConstants.VERSION.toString());
+    }
+
+    /**
      * @return true if the password matches
      */
     public boolean isPassword(Object guess) {
@@ -553,6 +583,11 @@ public class Server implements Runnable {
             mailer.shutdown();
         }
 
+        if (statusService != null) {
+            statusService.stop();
+            statusService = null;
+        }
+
         // Unregister Server Browser Setup
         if (serverBrowserUpdateTimer != null) {
             serverBrowserUpdateTimer.cancel();
@@ -608,7 +643,7 @@ public class Server implements Runnable {
         }
 
         Player gamePlayer = getGame().getPlayer(connId);
-        if (null != gamePlayer) {
+        if (gamePlayer != null) {
             gamePlayer.setColour(player.getColour());
             gamePlayer.setStartingPos(player.getStartingPos());
             gamePlayer.setStartWidth(player.getStartWidth());
@@ -672,20 +707,52 @@ public class Server implements Runnable {
         return oldName;
     }
 
+    /**
+     * Tells every player already in the game that someone was refused for running a different version. Only the
+     * name is passed on, never the address: that stays in the server log for the host.
+     *
+     * <p>The refused connection is still pending, so it is not among the connections this reaches.</p>
+     *
+     * @param refusedConnection the connection that was refused
+     *
+     * @author Illiani
+     * @since 0.51.01
+     */
+    private void notifyPlayersOfRefusedConnection(RefusedConnection refusedConnection) {
+        send(new Packet(PacketCommand.PLAYER_REFUSED_DIFFERENT_VERSION,
+              refusedConnection.playerName(),
+              refusedConnection.clientVersion(),
+              refusedConnection.serverVersion()));
+    }
+
     private boolean receivePlayerVersion(Packet packet, int connId) throws InvalidPacketDataException {
         final Version version = (Version) packet.getObject(0);
+        final Version serverVersion = SuiteConstants.VERSION;
 
-        if (!SuiteConstants.VERSION.is(version)) {
+        if (!serverVersion.is(version)) {
+            // Clients from 0.51.01 onwards send their player name alongside the version, so the other players can be
+            // told who was refused. Older clients send the version alone. The address goes to the server log only,
+            // never to the other players.
+            final AbstractConnection pendingConnection = getPendingConnection(connId);
+            final RefusedConnection refusedConnection = RefusedConnection.fromReceived(packet.getObject(1),
+                  (pendingConnection == null) ? null : pendingConnection.getInetAddress(),
+                  version,
+                  serverVersion);
+            final String playerName = refusedConnection.hasPlayerName()
+                  ? refusedConnection.playerName()
+                  : "unknown player";
+
             final String message = String.format("Client/Server Version Mismatch -- Client: %s, Server: %s",
                   version,
-                  SuiteConstants.VERSION);
-            LOGGER.error(message);
+                  serverVersion);
+            LOGGER.error("Refused connection from {} ({}): {}", playerName, refusedConnection.address(), message);
 
-            final Player player = getPlayer(connId);
             sendServerChat(String.format("For %s, Server reports:%s%s",
-                  ((player == null) ? "unknown player" : player.getName()),
+                  playerName,
                   System.lineSeparator(),
                   message));
+
+            notifyPlayersOfRefusedConnection(refusedConnection);
             return false;
         }
 
@@ -738,7 +805,7 @@ public class Server implements Runnable {
 
         // if it is not the lounge phase, this player becomes an observer
         Player player = getPlayer(connId);
-        if (!getGame().getPhase().isLounge() && (null != player) && (getGame().getEntitiesOwnedBy(player) < 1)) {
+        if (!getGame().getPhase().isLounge() && (player != null) && (getGame().getEntitiesOwnedBy(player) < 1)) {
             player.setObserver(true);
         }
 
@@ -779,7 +846,7 @@ public class Server implements Runnable {
 
         // Get the player *again*, because they may have disconnected.
         player = getPlayer(connId);
-        if (null != player) {
+        if (player != null) {
             String who = String.format("%s connected from %s", player.getName(), getClient(connId).getInetAddress());
             message = String.format("s: player #%d, %s", connId, who);
             LOGGER.info(message);
@@ -900,6 +967,23 @@ public class Server implements Runnable {
     }
 
     /**
+     * Ends any pause as the game returns to the lobby. A pause holds every incoming packet except chat, and the reset
+     * command is chat, so a game reset while paused used to reach the lobby still paused: Done presses, unit changes
+     * and settings were all held and never acted on. The held packets belong to the game that just ended and are
+     * thrown away.
+     */
+    public void endPauseForLobby() {
+        if (!pauseGate.isPaused()) {
+            LOGGER.debug("[LobbyReset] entering the lobby: the game was not paused");
+            return;
+        }
+        int discardedPackets = pauseGate.endPauseForLobby();
+        LOGGER.info("[LobbyReset] the game was paused when it returned to the lobby: resumed packet handling and "
+              + "discarded {} packet(s) held from the old game", discardedPackets);
+        sendServerChat(Messages.getString("Server.pauseEndedByLobby"));
+    }
+
+    /**
      * send a packet to the connection tells it load a locally saved game
      *
      * @param connId The <code>int</code> connection id to send to
@@ -960,6 +1044,7 @@ public class Server implements Runnable {
         }
 
         setGame(newGame);
+        newGame.getForces().logTopLevelOrder("Loaded saved game");
 
         // Saves created before mapName tracking was added land here with Board.BOARD_NAME_UNNAMED.
         // Reconstruct the name from the saved MapSettings so the Ruler title and other UI surfaces
@@ -1348,7 +1433,7 @@ public class Server implements Runnable {
         Player player = getGame().getPlayer(connId);
 
         // Check player. Please note, the connection may be pending.
-        if ((null == player) && (null == getPendingConnection(connId))) {
+        if ((player == null) && (getPendingConnection(connId) == null)) {
             String message = String.format("Server does not recognize player at connection %d", connId);
             LOGGER.error(message);
             return;

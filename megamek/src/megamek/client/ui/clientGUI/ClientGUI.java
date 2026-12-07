@@ -34,14 +34,7 @@
  */
 package megamek.client.ui.clientGUI;
 
-import java.awt.BorderLayout;
-import java.awt.CardLayout;
-import java.awt.Component;
-import java.awt.Container;
-import java.awt.Cursor;
-import java.awt.Dimension;
-import java.awt.HeadlessException;
-import java.awt.Image;
+import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.ComponentAdapter;
@@ -56,6 +49,7 @@ import java.io.OutputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.*;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 import java.util.jar.JarFile;
@@ -64,6 +58,7 @@ import javax.swing.*;
 import javax.swing.filechooser.FileFilter;
 import javax.swing.filechooser.FileNameExtensionFilter;
 
+import jakarta.annotation.Nullable;
 import megamek.MMConstants;
 import megamek.client.AbstractClient;
 import megamek.client.Client;
@@ -74,9 +69,9 @@ import megamek.client.bot.princess.BehaviorSettings;
 import megamek.client.commands.*;
 import megamek.client.event.BoardViewEvent;
 import megamek.client.event.BoardViewListener;
-import megamek.client.ratgenerator.GenerationContext;
 import megamek.client.event.MekDisplayEvent;
 import megamek.client.event.MekDisplayListener;
+import megamek.client.ratgenerator.GenerationContext;
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.audio.AudioService;
 import megamek.client.ui.clientGUI.audio.SoundManager;
@@ -111,6 +106,7 @@ import megamek.client.ui.dialogs.miniReport.MiniReportDisplayDialog;
 import megamek.client.ui.dialogs.miniReport.MiniReportDisplayPanel;
 import megamek.client.ui.dialogs.minimap.MinimapDialog;
 import megamek.client.ui.dialogs.minimap.MinimapPanel;
+import megamek.client.ui.dialogs.phaseDisplay.AutomaticEjectionWarning;
 import megamek.client.ui.dialogs.phaseDisplay.NovaNetworkViewDialog;
 import megamek.client.ui.dialogs.randomArmy.RandomArmyDialog;
 import megamek.client.ui.dialogs.unitDisplay.IHasUnitDisplay;
@@ -118,6 +114,7 @@ import megamek.client.ui.dialogs.unitDisplay.UnitDisplayDialog;
 import megamek.client.ui.dialogs.unitDisplay.UnitDisplayPanel;
 import megamek.client.ui.dialogs.unitSelectorDialogs.MegaMekUnitSelectorDialog;
 import megamek.client.ui.enums.DialogResult;
+import megamek.client.ui.panels.CommonSettingsPane;
 import megamek.client.ui.panels.ReceivingGameDataPanel;
 import megamek.client.ui.panels.StartingScenarioPanel;
 import megamek.client.ui.panels.WaitingForServerPanel;
@@ -136,7 +133,6 @@ import megamek.common.Hex;
 import megamek.common.Player;
 import megamek.common.Report;
 import megamek.common.actions.WeaponAttackAction;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Board;
 import megamek.common.board.BoardLocation;
 import megamek.common.board.Coords;
@@ -147,6 +143,7 @@ import megamek.common.equipment.AmmoMounted;
 import megamek.common.equipment.HandheldWeapon;
 import megamek.common.equipment.ICarryable;
 import megamek.common.equipment.Mounted;
+import megamek.common.equipment.SensorFamily;
 import megamek.common.equipment.WeaponMounted;
 import megamek.common.event.*;
 import megamek.common.event.board.GameBoardChangeEvent;
@@ -157,12 +154,14 @@ import megamek.common.event.entity.GameEntityRemoveEvent;
 import megamek.common.event.player.GamePlayerChangeEvent;
 import megamek.common.event.player.GamePlayerChatEvent;
 import megamek.common.event.player.GamePlayerDisconnectedEvent;
+import megamek.common.event.player.GamePlayerPingEvent;
 import megamek.common.game.Game;
 import megamek.common.hexArea.HexArea;
 import megamek.common.icons.Camouflage;
 import megamek.common.loaders.MULParser;
 import megamek.common.loaders.MekSummaryCache;
 import megamek.common.moves.MovePath;
+import megamek.common.net.enums.PacketCommand;
 import megamek.common.options.GameOptions;
 import megamek.common.options.OptionsConstants;
 import megamek.common.preference.IPreferenceChangeListener;
@@ -255,6 +254,7 @@ public class ClientGUI extends AbstractClientGUI
     public static final String VIEW_UNIT_OVERVIEW = "viewUnitOverview";
     public static final String VIEW_ZOOM_IN = "viewZoomIn";
     public static final String VIEW_ZOOM_OUT = "viewZoomOut";
+    public static final String VIEW_ZOOM_RESET = "viewZoomReset";
     public static final String VIEW_ZOOM_OVERVIEW_TOGGLE = "viewZoomOverviewToggle";
     public static final String VIEW_TOGGLE_ISOMETRIC = "viewToggleIsometric";
     public static final String VIEW_TOGGLE_HEX_COORDS = "viewToggleHexCoords";
@@ -389,6 +389,12 @@ public class ClientGUI extends AbstractClientGUI
     private OffBoardTargetOverlay offBoardOverlay;
     private BoardToastOverlay toastOverlay;
 
+    /**
+     * Set while a ping notice is written to the chat box, so that line does not also play the chat sound. Chat events
+     * are dispatched on the thread that raises them, so the flag is only ever read during that one call.
+     */
+    private boolean isQuietSystemMessage = false;
+
     private final ConcurrentLinkedQueue<Runnable> toastDripQueue = new ConcurrentLinkedQueue<>();
     private javax.swing.Timer toastDripTimer;
     /** Normalized report entries already shown as toasts this phase; see {@link ReportToastFormatter#formatReport}. */
@@ -411,9 +417,16 @@ public class ClientGUI extends AbstractClientGUI
     private JFileChooser dlgSaveList;
     private JFileChooser dlgSaveGifList;
     private final Client client;
+    /** Shared by the deployment and movement displays, which are rebuilt every phase. */
+    private final AutomaticEjectionWarning automaticEjectionWarning = new AutomaticEjectionWarning(this);
 
     private File curFileBoardImage;
     private File curFileBoard;
+
+    /**
+     * Have we prompted about bing?
+     */
+    private boolean firstBing = true;
 
     /**
      * Map each phase to the name of the card for the main display area.
@@ -827,8 +840,12 @@ public class ClientGUI extends AbstractClientGUI
     @Override
     protected void initializeFrame() {
         super.initializeFrame();
-        menuBar = CommonMenuBar.getMenuBarForGame();
-        menuBar.setClientSupplier(() -> client);
+        // This runs several times while the window is set up. Each menu bar registers with application-wide listener
+        // lists and only the one held here is released in die(), so build it once and reuse it (issue #9789).
+        if (menuBar == null) {
+            menuBar = CommonMenuBar.getMenuBarForGame();
+            menuBar.setClientSupplier(() -> client);
+        }
         frame.setJMenuBar(menuBar);
     }
 
@@ -962,12 +979,16 @@ public class ClientGUI extends AbstractClientGUI
               client.getGame());
         BridgeDeploySpriteHandler bridgeDeploySpriteHandler = new BridgeDeploySpriteHandler(this, client.getGame());
         groundObjectSpriteHandler = new GroundObjectSpriteHandler(this, client.getGame());
+        ScanSpriteHandler scanSpriteHandler = new ScanSpriteHandler(this, client);
         firingSolutionSpriteHandler = new FiringSolutionSpriteHandler(this, client);
         firingArcSpriteHandler = new FiringArcSpriteHandler(this);
         fleeZoneSpriteHandler = new FleeZoneSpriteHandler(this);
+        BotRouteSpriteHandler botRouteSpriteHandler = new BotRouteSpriteHandler(this, client.getGame());
         FortifyBuildSpriteHandler fortifyBuildSpriteHandler = new FortifyBuildSpriteHandler(this, client.getGame());
         DugInSpriteHandler dugInSpriteHandler = new DugInSpriteHandler(this, client.getGame());
         RubbleClearSpriteHandler rubbleClearSpriteHandler = new RubbleClearSpriteHandler(this, client.getGame());
+        CraneOperationSpriteHandler craneOperationSpriteHandler = new CraneOperationSpriteHandler(this,
+              client.getGame());
 
         spriteHandlers.addAll(List.of(movementEnvelopeHandler,
               movementModifierSpriteHandler,
@@ -979,20 +1000,20 @@ public class ClientGUI extends AbstractClientGUI
               bridgeRepairedSpriteHandler,
               bridgeDeploySpriteHandler,
               groundObjectSpriteHandler,
+              scanSpriteHandler,
               firingSolutionSpriteHandler,
               firingArcSpriteHandler,
               fleeZoneSpriteHandler,
+              botRouteSpriteHandler,
               fortifyBuildSpriteHandler,
               dugInSpriteHandler,
-              rubbleClearSpriteHandler));
+              rubbleClearSpriteHandler,
+              craneOperationSpriteHandler));
         spriteHandlers.forEach(BoardViewSpriteHandler::initialize);
     }
 
     @Override
     public void initialize() {
-        menuBar = CommonMenuBar.getMenuBarForGame();
-        menuBar.setClientSupplier(() -> client);
-        frame.setJMenuBar(menuBar);
         initializeFrame();
         super.initialize();
         boardViewsContainer.setName(CG_BOARD_VIEW);
@@ -1216,6 +1237,18 @@ public class ClientGUI extends AbstractClientGUI
         commonSettingsDialog.setVisible(true);
     }
 
+    private void showSettingsSubPage(String subpage) {
+        // Do we need to create the "settings" dialog?
+        if (commonSettingsDialog == null) {
+            commonSettingsDialog = new CommonSettingsDialog(frame, this, subpage);
+        } else {
+            commonSettingsDialog.selectRoute(subpage);
+        }
+
+        // Show the settings dialog.
+        commonSettingsDialog.setVisible(true);
+    }
+
     /**
      * Called when the user selects the "View->Game Options" menu item.
      */
@@ -1235,6 +1268,15 @@ public class ClientGUI extends AbstractClientGUI
 
 
     public void customizePlayer() {
+        Player localPlayer = client.getLocalPlayer();
+        // A player who joins a running game is on no team until they join one; the dialog has nothing to show them
+        if ((localPlayer == null) || (client.getGame().getTeamForPlayer(localPlayer) == null)) {
+            logger.info("[PlayerSettings] refused: local player {} has no team",
+                  (localPlayer == null) ? "(none)" : localPlayer.getName());
+            addToast(ToastLevel.ERROR, Messages.getString("ClientGUI.customizePlayer.noTeamMessage"));
+            return;
+        }
+        logger.info("[PlayerSettings] opening for {}", localPlayer.getName());
         PlayerSettingsDialog psd = new PlayerSettingsDialog(this, client, (BoardView) boardViews.get(0));
         psd.setVisible(true);
     }
@@ -1271,33 +1313,44 @@ public class ClientGUI extends AbstractClientGUI
         }
     }
 
-    private boolean resetMiniMapZoom(Container c) {
-        for (Component comp : c.getComponents()) {
-            if (comp instanceof MinimapPanel minimapPanel) {
-                minimapPanel.resetZoom();
-                return true;
-            } else {
-                if (resetMiniMapZoom((Container) comp)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
+    /**
+     * Moves the floating windows to the top left corner of the screen. Only the position changes; each window keeps
+     * its size, and the minimap keeps its zoom.
+     */
     public void resetWindowPositions() {
-        miniMaps.values().forEach(miniMap -> {
-            miniMap.setBounds(0, 0, miniMap.getWidth(), miniMap.getHeight());
-            resetMiniMapZoom(miniMap);
-        });
+        for (MinimapDialog miniMap : miniMaps.values()) {
+            miniMap.setLocation(0, 0);
+        }
         if (getUnitDisplayDialog() != null) {
-            getUnitDisplayDialog().setBounds(0, 0, getUnitDisplay().getWidth(), getUnitDisplay().getHeight());
+            getUnitDisplayDialog().setLocation(0, 0);
         }
         if (getForceDisplayDialog() != null) {
-            getForceDisplayDialog().setBounds(0,
-                  0,
-                  getForceDisplayPanel().getWidth(),
-                  getForceDisplayPanel().getHeight());
+            getForceDisplayDialog().setLocation(0, 0);
+        }
+        if (getMekSelectorDialog() != null) {
+            // This one reads the GUIP every time it goes visible, so need to set those directly.
+            GUIP.setMekSelectorSizeHeight(getMekSelectorDialog().getHeight());
+            GUIP.setMekSelectorSizeWidth(getMekSelectorDialog().getWidth());
+            GUIP.setMekSelectorPosX(0);
+            GUIP.setMekSelectorPosY(0);
+        }
+        if (getRoundsInAirDialog() != null) {
+            getRoundsInAirDialog().setBounds(0,
+                                             0,
+                                             getRoundsInAirDialog().getWidth(),
+                                             getRoundsInAirDialog().getHeight());
+        }
+        if (getGameOptionsDialog() != null) {
+            getGameOptionsDialog().setBounds(0,
+                                             0,
+                                             getGameOptionsDialog().getWidth(),
+                                             getGameOptionsDialog().getHeight());
+        }
+        if (getNetworkInformationDialog() != null) {
+            getNetworkInformationDialog().setBounds(0,
+                                                    0,
+                                                    getNetworkInformationDialog().getWidth(),
+                                                    getNetworkInformationDialog().getHeight());
         }
         if (getMiniReportDisplayDialog() != null) {
             getMiniReportDisplayDialog().setBounds(0,
@@ -1321,10 +1374,13 @@ public class ClientGUI extends AbstractClientGUI
             commonSettingsDialog.setBounds(0, 0, commonSettingsDialog.getWidth(), commonSettingsDialog.getHeight());
         }
         if (getBotCommandsDialog() != null) {
-            getBotCommandsDialog().setBounds(0,
-                  0,
-                  getBotCommandsDialog().getWidth(),
-                  getBotCommandsDialog().getHeight());
+            getBotCommandsDialog().setLocation(0, 0);
+        }
+        if (getRandomArmyDialog() != null) {
+            getRandomArmyDialog().setBounds(0, 0, getRandomArmyDialog().getWidth(), getRandomArmyDialog().getHeight());
+        }
+        if (getRandomNameDialog() != null) {
+            getRandomNameDialog().setBounds(0, 0, getRandomNameDialog().getWidth(), getRandomNameDialog().getHeight());
         }
     }
 
@@ -1527,6 +1583,9 @@ public class ClientGUI extends AbstractClientGUI
             case VIEW_ZOOM_OUT:
                 boardViews.get(0).zoomOut();
                 break;
+            case VIEW_ZOOM_RESET:
+                boardViews.get(0).zoomReset();
+                break;
             case VIEW_ZOOM_OVERVIEW_TOGGLE:
                 boardViews.get(0).zoomOverviewToggle();
                 break;
@@ -1682,6 +1741,11 @@ public class ClientGUI extends AbstractClientGUI
             getPlayerListDialog().saveSettings();
         }
 
+        // Rounds in Air Dialog
+        if (getRoundsInAirDialog() != null) {
+            getRoundsInAirDialog().saveSettings();
+        }
+
         // Ruler display
         if ((ruler != null) && (ruler.getSize().width != 0) && (ruler.getSize().height != 0)) {
             GUIP.setRulerPosX(ruler.getLocation().x);
@@ -1703,12 +1767,18 @@ public class ClientGUI extends AbstractClientGUI
             return;
         }
 
+        // Capture window positions before anything is torn down.
+        saveSettings();
+
         // Tell all the displays to remove themselves as listeners.
         boolean reportHandled = false;
         boardViews().forEach(IBoardView::dispose);
 
         for (String s : phaseComponents.keySet()) {
             JComponent component = phaseComponents.get(s);
+            if (component instanceof StatusBarPhaseDisplay statusBarPhaseDisplay) {
+                statusBarPhaseDisplay.removePreferenceListeners();
+            }
             if (component instanceof ReportDisplay) {
                 if (reportHandled) {
                     continue;
@@ -1720,6 +1790,14 @@ public class ClientGUI extends AbstractClientGUI
             }
         }
         phaseComponents.clear();
+
+        // These register with application-wide preference stores. Left registered, they keep this window and its
+        // game in memory after the game ends, one more for every battle in a MekHQ session (issue #9789).
+        unitDisplayPanel.dispose();
+        if (forceDisplayPanel != null) {
+            forceDisplayPanel.dispose();
+        }
+        tilesetManager.dispose();
 
         client.die();
 
@@ -3017,7 +3095,7 @@ public class ClientGUI extends AbstractClientGUI
         // from the same directory that MM is in
         var mmlPath = CP.getMmlPath();
         var autodetect = false;
-        if (null == mmlPath || mmlPath.isBlank()) {
+        if (mmlPath == null || mmlPath.isBlank()) {
             autodetect = true;
             mmlPath = "MegaMekLab.jar";
         }
@@ -3145,12 +3223,151 @@ public class ClientGUI extends AbstractClientGUI
         audioService.playSound(SoundType.BING_CHAT);
     }
 
+    /**
+     * This prompts the user if they want to have the My Turn notifications enabled or not
+     */
+    private void promptForSound() {
+        JCheckBox chkSoundNagSuppress = new JCheckBox(Messages.getString("ClientGUI.bingRemember"));
+        JButton launchSettings = new JButton(Messages.getString("ClientGUI.bingLaunchSettings"));
+        JButton playMyTurnSound = new JButton(Messages.getString("ClientGUI.bingPlay"));
+        JLabel lblPlay = new JLabel(Messages.getString("ClientGUI.bingPlaySound"));
+        JLabel lblMessage = new JLabel(Messages.getString("ClientGUI.bingMessage"));
+        JLabel lblClientSettings = new JLabel(Messages.getString("ClientGUI.bingClientSettings"));
+
+        int padding;
+        // Action listeners
+        launchSettings.addActionListener(e -> showSettingsSubPage(CommonSettingsPane.SETTINGS_AUDIO));
+        playMyTurnSound.addActionListener(e -> audioService.playSoundNoMute(SoundType.BING_MY_TURN));
+
+        // Set alignments
+        lblPlay.setAlignmentX(Component.LEFT_ALIGNMENT);
+        lblClientSettings.setAlignmentX(Component.LEFT_ALIGNMENT);
+        launchSettings.setAlignmentX(Component.RIGHT_ALIGNMENT);
+        lblMessage.setAlignmentX(Component.LEFT_ALIGNMENT);
+        chkSoundNagSuppress.setAlignmentX(Component.LEFT_ALIGNMENT);
+        lblClientSettings.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+        // Audio button panel
+        padding = UIUtil.scaleForGUI(5);
+        JPanel playSoundPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, padding, 0));
+        playSoundPanel.add(lblPlay);
+        playSoundPanel.add(playMyTurnSound);
+
+        // Client settings label panel
+        JPanel clientSettingsPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        clientSettingsPanel.add(lblClientSettings);
+
+        // Client Settings button panel
+        JPanel settingsButtonPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
+        settingsButtonPanel.add(launchSettings);
+
+        // Panel alignment
+        playSoundPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        settingsButtonPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        playSoundPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        settingsButtonPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        clientSettingsPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+        // Audio sub-panel
+        JPanel audioPanel = new JPanel();
+        audioPanel.setLayout(new BoxLayout(audioPanel, BoxLayout.Y_AXIS));
+
+        padding = UIUtil.scaleForGUI(10);
+        audioPanel.setBorder(
+                BorderFactory.createCompoundBorder(
+                        BorderFactory.createEtchedBorder(),
+                        BorderFactory.createEmptyBorder(padding, padding, padding, padding)
+                )
+        );
+
+        audioPanel.add(playSoundPanel);
+        padding = UIUtil.scaleForGUI(20);
+        audioPanel.add(Box.createVerticalStrut(padding));
+        audioPanel.add(clientSettingsPanel);
+        padding = UIUtil.scaleForGUI(5);
+        audioPanel.add(Box.createVerticalStrut(padding));
+        audioPanel.add(settingsButtonPanel);
+
+        // Main content panel
+        JPanel panel = new JPanel();
+        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+
+        panel.add(lblMessage);
+        padding = UIUtil.scaleForGUI(10);
+        panel.add(Box.createVerticalStrut(padding));
+        panel.add(audioPanel);
+        panel.add(Box.createVerticalStrut(padding));
+        panel.add(chkSoundNagSuppress);
+
+        int response = JOptionPane.showConfirmDialog(null,
+                                                     panel,
+              Messages.getString("ClientGUI.bingTitle"),
+              JOptionPane.YES_NO_OPTION,
+              JOptionPane.QUESTION_MESSAGE);
+        boolean soundPrompt = (response == JOptionPane.YES_OPTION);
+        boolean currentSetting = GUIPreferences.getInstance().getSoundMuteMyTurn();
+        if (soundPrompt != currentSetting) {
+            GUIPreferences.getInstance().setSoundMuteMyTurn(soundPrompt);
+        }
+        // The tick box decides whether to ask again, whichever answer was given
+        if (chkSoundNagSuppress.isSelected()) {
+            GUIPreferences.getInstance().setSoundPromptSuppress(true);
+        }
+        logger.debug("[TurnSoundPrompt] Answered: mute my turn = {}, don't ask again = {}",
+              soundPrompt, chkSoundNagSuppress.isSelected());
+    }
+
     public void bingMyTurn() {
+        if (firstBing && !GUIP.getSoundPromptSuppress()) {
+            // Clear the flag before the modal dialog opens: it keeps handling events while open, and a fast
+            // opponent such as a bot can call this again before it closes, which opened a second prompt
+            firstBing = false;
+            logger.debug("[TurnSoundPrompt] Showing the game-start prompt");
+            promptForSound();
+        }
         audioService.playSound(SoundType.BING_MY_TURN);
     }
 
     public void bingOthersTurn() {
         audioService.playSound(SoundType.BING_OTHERS_TURN);
+    }
+
+    /**
+     * Plays the "my turn" sound before a pop-up that holds the game until this player answers it.
+     *
+     * @param decision the request type, written to the log so a test can see which pop-up rang
+     */
+    private void bingForDecision(PacketCommand decision) {
+        logger.info("Decision prompt {}: playing my-turn sound", decision);
+        bingMyTurn();
+    }
+
+    /**
+     * Plays the ping sound and shows who pinged this player: a toast on the board in game, or a line in the chat box in
+     * the lobby or when toasts are switched off. The chat line does not also play the chat sound.
+     *
+     * @param event the ping, naming its sender
+     */
+    private void showPing(GamePlayerPingEvent event) {
+        Player sender = client.getGame().getPlayer(event.senderId());
+        String senderName = (sender == null) ? Messages.getString("ClientGUI.ping.unknownSender") : sender.getName();
+        String notice = Messages.getString(event.isToEveryone() ? "ClientGUI.ping.everyone" : "ClientGUI.ping.you",
+              senderName);
+        audioService.playSound(SoundType.BING_PING);
+        boolean canToast = !client.getGame().getPhase().isLounge() && (toastOverlay != null)
+              && GUIP.getToastEnabled();
+        logger.info("[PlayerPing] pinged by {} (everyone: {}), notice as {}, ping sound muted: {}",
+              senderName, event.isToEveryone(), canToast ? "toast" : "chat line", GUIP.getSoundMutePing());
+        if (canToast) {
+            addToast(ToastLevel.INFO, notice);
+        } else {
+            isQuietSystemMessage = true;
+            try {
+                systemMessage(notice);
+            } finally {
+                isQuietSystemMessage = false;
+            }
+        }
     }
 
     private void setWeaponOrderPrefs(boolean prefChange) {
@@ -3160,6 +3377,38 @@ public class ClientGUI extends AbstractClientGUI
                   && ((!entity.isDeployed()) || (prefChange))) {
                 entity.setWeaponSortOrder(GUIP.getDefaultWeaponSortOrder());
                 client.sendEntityWeaponOrderUpdate(entity);
+            }
+        }
+    }
+
+    /**
+     * Applies the player's sensor preference to their own units, picking for each one the first sensor family on the
+     * preference list that the unit actually carries a sensor for.
+     *
+     * <p>Example: the preference lists Active Probe, then Infrared, then Magscan. A Marauder MAD-3R carries Mek
+     * Radar, Mek IR, Mek Magscan and Mek Seismic but no probe, so it deploys on Mek IR instead of the Mek Radar it
+     * would otherwise have defaulted to. A Cicada CDA-3M carrying a Beagle Active Probe still deploys on the
+     * probe.</p>
+     *
+     * <p>Units belonging to anyone else are left alone, bots included, so this never changes what Princess or CASPAR
+     * do. A unit whose sensor the player picked by hand is left alone as well, in the lobby or in round zero.</p>
+     *
+     * <p>A unit that has already deployed is never touched. Changing the preference part-way through a game switches
+     * the sensors of reinforcements still waiting to come on, and nothing that is already on the board.</p>
+     */
+    private void setSensorPrefs() {
+        List<SensorFamily> preferenceOrder = GUIP.getSensorPreferenceOrder();
+        Player localPlayer = client.getLocalPlayer();
+        for (Entity entity : client.getGame().getEntitiesVector()) {
+            if (!entity.getOwner().equals(localPlayer)
+                  || entity.hasCustomSensorChoice()
+                  || entity.isDeployed()) {
+                continue;
+            }
+            int preferredSensorIndex = SensorFamily.preferredSensorIndex(entity, preferenceOrder);
+            if (preferredSensorIndex >= 0) {
+                entity.setNextSensor(entity.getSensors().elementAt(preferredSensorIndex));
+                client.sendSensorChange(entity.getId(), preferredSensorIndex);
             }
         }
     }
@@ -3202,7 +3451,6 @@ public class ClientGUI extends AbstractClientGUI
                           client.getGame(),
                           boardView,
                           ClientGUI.this,
-                          null,
                           boardId));
                     // A board arriving during the lounge (lobby-built battlefield) must not pop up the minimap;
                     // the boards are re-sent at game start (EXCHANGE), which shows it as usual.
@@ -3265,7 +3513,14 @@ public class ClientGUI extends AbstractClientGUI
 
         @Override
         public void gamePlayerChat(GamePlayerChatEvent e) {
-            bingChat();
+            if (!isQuietSystemMessage) {
+                bingChat();
+            }
+        }
+
+        @Override
+        public void gamePlayerPing(GamePlayerPingEvent event) {
+            showPing(event);
         }
 
         @Override
@@ -3313,6 +3568,7 @@ public class ClientGUI extends AbstractClientGUI
 
             if (phase.isDeployment()) {
                 setWeaponOrderPrefs(false);
+                setSensorPrefs();
             }
 
             menuBar.setPhase(phase);
@@ -3494,7 +3750,7 @@ public class ClientGUI extends AbstractClientGUI
                     Object[] options;
                     MovePath[] paths;
                     int optionType;
-                    if (Game.rulesManager.getRulesMovement().isDominoMoveLegal(direction, entity, stepForward, true) 
+                    if (Game.rulesManager.getRulesMovement().isDominoMoveLegal(direction, entity, stepForward, true)
                           && Game.rulesManager.getRulesMovement().isDominoMoveLegal(direction, entity, stepBackward,
                           false)) {
                         options = new Object[3];
@@ -3533,6 +3789,7 @@ public class ClientGUI extends AbstractClientGUI
                         paths[1] = null;
                         optionType = JOptionPane.YES_NO_OPTION;
                     }
+                    bingForDecision(gameCFREvent.getCFRType());
                     int choice = JOptionPane.showOptionDialog(frame,
                           Messages.getFormattedString("CFRDomino.Message", entity.getDisplayName()),
                           Messages.getString("CFRDomino.Title"),
@@ -3576,6 +3833,7 @@ public class ClientGUI extends AbstractClientGUI
                         amsList.setSelectionModel(new AmsAssignGUI(amsList, 1));
                     }
 
+                    bingForDecision(gameCFREvent.getCFRType());
                     int amsResult = JOptionPane.showConfirmDialog(frame,
                           amsScrollPane,
                           Messages.getString("CFRAMSAssign.Message", entity.getDisplayName()),
@@ -3625,6 +3883,7 @@ public class ClientGUI extends AbstractClientGUI
                         apdsOptions.add(waaMsg);
                     }
 
+                    bingForDecision(gameCFREvent.getCFRType());
                     result = JOptionPane.showInputDialog(frame,
                           Messages.getString("CFRAPDSAssign.Message", entity.getDisplayName()),
                           Messages.getString("CFRAPDSAssign.Title", entity.getDisplayName()),
@@ -3668,6 +3927,7 @@ public class ClientGUI extends AbstractClientGUI
                     getBoardView().cursor(target.getPosition());
 
                     // Ask whether the player wants to take a PBS or not
+                    bingForDecision(gameCFREvent.getCFRType());
                     int pbsChoice = JOptionPane.showConfirmDialog(frame,
                           Messages.getString("ClientGUI.PointBlankShot.Message",
                                 target.getShortName(),
@@ -3712,6 +3972,7 @@ public class ClientGUI extends AbstractClientGUI
                     }
                     logger.debug("CFR_TELEGUIDED_TARGET: showing dialog with {} targets", targetDescriptions.size());
                     // Set up the selection pane
+                    bingForDecision(gameCFREvent.getCFRType());
                     input = (String) JOptionPane.showInputDialog(frame,
                           Messages.getString("TeleMissileTargetDialog.message"),
                           Messages.getString("TeleMissileTargetDialog.title"),
@@ -3750,6 +4011,7 @@ public class ClientGUI extends AbstractClientGUI
                     }
                     logger.debug("CFR_TAG_TARGET: showing dialog with {} targets", TAGTargetDescriptions.size());
                     // Set up the selection pane
+                    bingForDecision(gameCFREvent.getCFRType());
                     input = (String) JOptionPane.showInputDialog(frame,
                           Messages.getString("TAGTargetDialog.message"),
                           Messages.getString("TAGTargetDialog.title"),
@@ -3782,6 +4044,13 @@ public class ClientGUI extends AbstractClientGUI
     @Override
     public Client getClient() {
         return client;
+    }
+
+    /**
+     * @return the warning that ejecting crews will die, shared by every phase display so it is given once per round
+     */
+    public AutomaticEjectionWarning getAutomaticEjectionWarning() {
+        return automaticEjectionWarning;
     }
 
     @Override
@@ -4019,11 +4288,29 @@ public class ClientGUI extends AbstractClientGUI
     @Override
     public boolean shouldIgnoreHotKeys() {
         return ignoreHotKeys
+              || !isGameWindowActive()
               || ((gameOptionsDialog != null) && gameOptionsDialog.isVisible())
               || UIUtil.isModalDialogDisplayed()
               || ((help != null) && help.isVisible())
               || ((commonSettingsDialog != null) && commonSettingsDialog.isVisible())
               || ((aw != null) && aw.isVisible());
+    }
+
+    /**
+     * The key dispatcher is registered application-wide, so when this game runs inside MekHQ it also sees keys typed
+     * into MekHQ windows. Hotkeys must only fire while the game frame, or a window it owns such as the minimap, is the
+     * active window; otherwise e.g. Backspace (undo step) and the arrow keys (weapon/target cycling) are swallowed
+     * from MekHQ text fields. See MekHQ issue #10642.
+     */
+    private boolean isGameWindowActive() {
+        Window window = KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow();
+        while (window != null) {
+            if (window == frame) {
+                return true;
+            }
+            window = window.getOwner();
+        }
+        return false;
     }
 
     void editBots() {
@@ -4049,7 +4336,7 @@ public class ClientGUI extends AbstractClientGUI
             // An experimental bot that fails to stand up must not leave the seat empty: the player asked
             // for a bot in that slot, so Princess takes it instead. Guarded like the first attempt, so a
             // failure here degrades to an empty seat and a log line rather than a crash.
-            if ((null == botClient) && (AIType.PRINCESS != aiType)) {
+            if ((botClient == null) && (AIType.PRINCESS != aiType)) {
                 message.append(" Falling back to Princess. ");
                 try {
                     botClient = util.replaceGhostWithBot(AIType.PRINCESS, newBotSettings.get(ghostName),
@@ -4123,9 +4410,14 @@ public class ClientGUI extends AbstractClientGUI
                 setWeaponOrderPrefs(true);
                 getUnitDisplay().displayEntity(getUnitDisplay().getCurrentEntity());
             }
+            case GUIPreferences.SENSOR_PREFERENCE_ORDER -> {
+                setSensorPrefs();
+                getUnitDisplay().displayEntity(getUnitDisplay().getCurrentEntity());
+            }
             case GUIPreferences.SOUND_BING_FILENAME_CHAT,
                  GUIPreferences.SOUND_BING_FILENAME_MY_TURN,
-                 GUIPreferences.SOUND_BING_FILENAME_OTHERS_TURN -> audioService.loadSoundFiles();
+                 GUIPreferences.SOUND_BING_FILENAME_OTHERS_TURN,
+                 GUIPreferences.SOUND_BING_FILENAME_PING -> audioService.loadSoundFiles();
             case GUIPreferences.MASTER_VOLUME -> audioService.setVolume();
             case GUIPreferences.BOT_COMMANDS_ENABLED, GUIPreferences.BOT_COMMANDS_LOCATION ->
                 // Route through maybeShowBotCommands() so the phase rules (non-board phases never show the panel)

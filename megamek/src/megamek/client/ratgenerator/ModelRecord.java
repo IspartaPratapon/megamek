@@ -42,8 +42,8 @@ import megamek.common.equipment.AmmoType;
 import megamek.common.equipment.Engine;
 import megamek.common.equipment.EquipmentType;
 import megamek.common.equipment.MiscType;
-import megamek.common.equipment.enums.MiscTypeFlag;
 import megamek.common.equipment.WeaponType;
+import megamek.common.equipment.enums.MiscTypeFlag;
 import megamek.common.loaders.MekSummary;
 import megamek.common.units.Aero;
 import megamek.common.units.EntityMovementMode;
@@ -521,7 +521,7 @@ public class ModelRecord extends AbstractUnitRecord {
 
             // EquipmentType.get is throwing an NPE intermittently, and the only possibility
             // I can see is that there is a null equipment name.
-            if (null == unitData.getEquipmentNames().get(i)) {
+            if (unitData.getEquipmentNames().get(i) == null) {
                 logger.error("RATGenerator ModelRecord encountered null equipment name" +
                       " in MekSummary for {}, index {}", unitData.getName(), i);
                 continue;
@@ -732,6 +732,7 @@ public class ModelRecord extends AbstractUnitRecord {
                 // Add the umbrella ENGINEER role plus any specific engineer facet (bridging,
                 // demolition, fieldworks, minesweeping) implied by carried engineering equipment.
                 addEngineerRoles(eq, roles);
+                addDroneRole(eq, roles);
                 // Save a bit of time, anything introduced after this date is assumed to be
                 // advanced
                 if (!losTech && (eq.getIntroductionDate() >= 3067)) {
@@ -763,6 +764,24 @@ public class ModelRecord extends AbstractUnitRecord {
         primitive = basePrimitive && !losTech && !clan;
         retroTech = basePrimitive && (losTech || clan);
 
+    }
+
+    /**
+     * Adds the {@link MissionRole#DRONE} role to a drone or a drone carrier. A drone runs on a drone operating system
+     * or a smart robotic control system; a carrier mounts a drone carrier control system. Both are kept out of
+     * generated forces unless drones are asked for. Units the equipment misses can be tagged {@code drone} in the year
+     * files.
+     *
+     * @param equipment a single piece of the unit's equipment
+     * @param roles     the role set to add the drone role to
+     */
+    static void addDroneRole(EquipmentType equipment, Set<MissionRole> roles) {
+        boolean isRemoteDrone = equipment.hasFlag(MiscTypeFlag.F_DRONE_OPERATING_SYSTEM);
+        boolean isRoboticDrone = equipment.hasFlag(MiscTypeFlag.F_SRCS) || equipment.hasFlag(MiscTypeFlag.F_SASRCS);
+        boolean isDroneCarrier = equipment.hasFlag(MiscTypeFlag.F_DRONE_CARRIER_CONTROL);
+        if (isRemoteDrone || isRoboticDrone || isDroneCarrier) {
+            roles.add(MissionRole.DRONE);
+        }
     }
 
     /**

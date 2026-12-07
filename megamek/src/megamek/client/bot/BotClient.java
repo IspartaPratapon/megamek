@@ -39,13 +39,14 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.InputStreamReader;
 import java.util.*;
-
+import java.util.concurrent.ConcurrentHashMap;
 import javax.swing.JFrame;
 import javax.swing.JOptionPane;
 import javax.swing.JScrollPane;
 import javax.swing.JTextPane;
 import javax.swing.ScrollPaneConstants;
 
+import jakarta.annotation.Nullable;
 import megamek.client.AbstractClient;
 import megamek.client.Client;
 import megamek.client.bot.princess.BehaviorSettings;
@@ -60,55 +61,52 @@ import megamek.common.ToHitData;
 import megamek.common.actions.EntityAction;
 import megamek.common.actions.GhostTargetAction;
 import megamek.common.actions.WeaponAttackAction;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Board;
 import megamek.common.board.BoardLocation;
 import megamek.common.board.Coords;
 import megamek.common.compute.Compute;
 import megamek.common.compute.ComputeECM;
 import megamek.common.enums.GamePhase;
+import megamek.common.enums.MoveStepType;
 import megamek.common.equipment.AmmoType;
 import megamek.common.equipment.AmmoType.AmmoTypeEnum;
 import megamek.common.equipment.AmmoType.Munitions;
 import megamek.common.equipment.Minefield;
 import megamek.common.equipment.MiscMounted;
-import megamek.common.equipment.MiscType;
 import megamek.common.equipment.Mounted;
 import megamek.common.equipment.WeaponMounted;
 import megamek.common.equipment.WeaponType;
 import megamek.common.event.GameCFREvent;
 import megamek.common.event.GameListenerAdapter;
-import megamek.common.event.entity.GameEntityChangeEvent;
-import megamek.common.event.entity.GameEntityNewEvent;
 import megamek.common.event.GamePhaseChangeEvent;
 import megamek.common.event.GameReportEvent;
 import megamek.common.event.GameTurnChangeEvent;
+import megamek.common.event.entity.GameEntityChangeEvent;
+import megamek.common.event.entity.GameEntityNewEvent;
 import megamek.common.event.player.GamePlayerChatEvent;
 import megamek.common.game.Game;
 import megamek.common.game.InitiativeRoll;
 import megamek.common.moves.MovePath;
+import megamek.common.moves.MoveStep;
 import megamek.common.net.packets.InvalidPacketDataException;
 import megamek.common.net.packets.Packet;
-import megamek.common.options.OptionsConstants;
 import megamek.common.pathfinder.BoardClusterTracker;
 import megamek.common.preference.PreferenceManager;
 import megamek.common.rolls.TargetRoll;
 import megamek.common.turns.SpecificEntityTurn;
-import megamek.common.units.Entity;
-import megamek.common.units.EntityListFile;
-import megamek.common.units.EntityMovementMode;
-import megamek.common.units.IBuilding;
-import megamek.common.units.Infantry;
-import megamek.common.units.Mek;
-import megamek.common.units.ProtoMek;
-import megamek.common.units.Terrains;
-import megamek.common.units.VTOL;
+import megamek.common.units.*;
 import megamek.common.util.BoardUtilities;
 import megamek.common.util.StringUtil;
 import megamek.logging.MMLogger;
 
 public abstract class BotClient extends Client {
     private final static MMLogger LOGGER = MMLogger.create(BotClient.class);
+    /**
+     * Traces each step a bot takes before it clicks Done on the end-of-round and initiative reports. Named outside
+     * {@code megamek.client.bot} so the lines reach megamek.log under both the MegaMek and the MekHQ logging setup;
+     * MekHQ only lets errors through from the bot package.
+     */
+    private static final MMLogger DONE_LEDGER_LOGGER = MMLogger.create("megamek.feature.BotDoneLedger");
 
     public static final int BOT_TURN_RETRY_COUNT = 3;
 
@@ -121,6 +119,17 @@ public abstract class BotClient extends Client {
      */
     public AIType getAIType() {
         return AIType.PRINCESS;
+    }
+
+    /**
+     * Builds the chat line this bot says when it joins the lobby. It names the bot's AI type, so a player who
+     * switches a bot between Princess and CASPAR can see which one actually started.
+     *
+     * @return the localised lobby greeting, for example "Hi, I'm a CASPAR bot client!"
+     */
+    String getLoungeGreeting() {
+        String aiTypeName = Messages.getString("BotClient.aiType." + getAIType().name());
+        return Messages.getString("BotClient.Hi", aiTypeName);
     }
 
     private List<Entity> currentTurnEnemyEntities;
@@ -141,9 +150,142 @@ public abstract class BotClient extends Client {
     int lastCalculatedTurnIndex = -1;
     int calculatedTurnsThisPhase = 0;
 
+    /**
+     * The unit this bot last sent a move or attack for, and the turn index it was sent on, so a refusal can be traced.
+     * Written on the calc thread and read on the turn-change listener thread.
+     */
+    private volatile int lastActedEntityId = Entity.NONE;
+    private volatile int lastActedTurnIndex = -1;
+
+    /**
+     * Units whose move or attack the server refused this phase. The bot leaves them out when it picks a unit, so a
+     * restarted turn cannot pick the same refused unit again, and each unit can restart a turn at most once. Changed on the turn-change listener thread and read on the calc thread.
+     */
+    private final Set<Integer> refusedEntityIds = ConcurrentHashMap.newKeySet();
+
     /** Test seam for the spawn decision: would a turn-change event at this turn index spawn a calc? */
     boolean shouldSpawnForTest(int turnIndex) {
         return turnIndex != lastCalculatedTurnIndex;
+    }
+
+    /**
+     * Whether a turn-change event is the server handing back a turn it refused. The server resends the same turn
+     * index, naming this bot as the previous player, when it rejects the bot's move or attack. Only a move or attack
+     * this bot sent on that same turn index counts, and only once per unit, so a unit that keeps being refused cannot
+     * loop.
+     *
+     * @param turnIndex         the turn index of the event
+     * @param previousPlayerId  the previous player id the event carries
+     * @param simultaneousPhase whether the current phase is simultaneous, where duplicate events are normal
+     *
+     * @return {@code true} when the bot should start this turn over
+     */
+    boolean isRefusedTurnRestart(int turnIndex, int previousPlayerId, boolean simultaneousPhase) {
+        return (turnIndex == lastCalculatedTurnIndex)
+              && !simultaneousPhase
+              && (previousPlayerId == localPlayerNumber)
+              && (lastActedTurnIndex == turnIndex)
+              && (lastActedEntityId != Entity.NONE)
+              && !refusedEntityIds.contains(lastActedEntityId);
+    }
+
+    /**
+     * Records the refused unit and clears the turn dedupe, so the next spawn check calculates this turn again.
+     */
+    void startRefusedTurnOver() {
+        refusedEntityIds.add(lastActedEntityId);
+        LOGGER.warn("[TurnRestart] {}: the server refused the move or attack for entity ID {} on turn {}; "
+                    + "starting the turn over without it",
+              getName(), lastActedEntityId, lastActedTurnIndex);
+        lastCalculatedTurnIndex = -1;
+    }
+
+    /**
+     * @param entity the unit to check
+     *
+     * @return {@code true} if the server refused a move or attack for this unit earlier in this phase
+     */
+    public boolean isRefusedThisPhase(@Nullable Entity entity) {
+        return (entity != null) && refusedEntityIds.contains(entity.getId());
+    }
+
+    @Override
+    public void moveEntity(int id, MovePath md) {
+        lastActedEntityId = id;
+        lastActedTurnIndex = game.getTurnIndex();
+        recordWalkOnDeployment(id, md);
+        super.moveEntity(id, md);
+    }
+
+    /**
+     * Records the attack like a move, so an attack the server refuses starts the turn over instead of leaving the bot
+     * waiting on a turn it thinks it has already taken (issue #9811).
+     */
+    @Override
+    public void sendAttackData(int entityId, Vector<EntityAction> attacks) {
+        lastActedEntityId = entityId;
+        lastActedTurnIndex = game.getTurnIndex();
+        super.sendAttackData(entityId, attacks);
+    }
+
+    /**
+     * Records a move that deploys its unit, the same as a deployment sent in the deployment phase, so a walk-on the
+     * server refuses is tried again on another hex. A move without a {@code DEPLOY} step is not recorded.
+     *
+     * @param entityId the ID of the unit being moved
+     * @param movePath the path about to be sent; may be {@code null}
+     */
+    private void recordWalkOnDeployment(int entityId, @Nullable MovePath movePath) {
+        if (movePath == null) {
+            return;
+        }
+        for (MoveStep step : movePath.getStepVector()) {
+            if ((step.getType() == MoveStepType.DEPLOY) && (step.getPosition() != null)) {
+                refusedDeploymentTracker.recordSentDeployment(entityId, step.getPosition(), step.getBoardId(),
+                      game.getTurnIndex());
+                return;
+            }
+        }
+    }
+
+    /** The deployment this bot last sent and the hexes the server has refused this phase. */
+    private final RefusedDeploymentTracker refusedDeploymentTracker = new RefusedDeploymentTracker();
+
+    @Override
+    public void deploy(int id, Coords coords, int boardId, int nFacing, int elevation, List<Entity> loadedUnits,
+          boolean assaultDrop) {
+        refusedDeploymentTracker.recordSentDeployment(id, coords, boardId, game.getTurnIndex());
+        super.deploy(id, coords, boardId, nFacing, elevation, loadedUnits, assaultDrop);
+    }
+
+    /**
+     * Whether a turn-change event is the server handing back a turn because it refused this bot's deployment. The
+     * server resends the same turn index, naming this bot as the previous player. A unit the server did deploy is
+     * never a refusal, whatever the event looks like.
+     *
+     * @param turnIndex         the turn index of the event
+     * @param previousPlayerId  the previous player id the event carries
+     * @param simultaneousPhase whether the current phase is simultaneous, where duplicate events are normal
+     *
+     * @return {@code true} when the bot should deploy the refused unit again on another hex
+     */
+    boolean isRefusedDeploymentRestart(int turnIndex, int previousPlayerId, boolean simultaneousPhase) {
+        boolean isSameTurnHandedBack = (turnIndex == lastCalculatedTurnIndex)
+              && !simultaneousPhase
+              && (previousPlayerId == localPlayerNumber);
+        if (!isSameTurnHandedBack || !refusedDeploymentTracker.isRetryableRefusal(turnIndex)) {
+            return false;
+        }
+        Entity sentUnit = game.getEntity(refusedDeploymentTracker.getLastSentEntityId());
+        return (sentUnit != null) && !sentUnit.isDeployed();
+    }
+
+    /**
+     * Rules out the refused hex and clears the turn dedupe, so the next spawn check calculates this turn again.
+     */
+    void startRefusedDeploymentOver() {
+        refusedDeploymentTracker.markLastDeploymentRefused(getName());
+        lastCalculatedTurnIndex = -1;
     }
 
     // Let bots remember whether they've rerolled an initiative roll this round
@@ -222,6 +364,16 @@ public abstract class BotClient extends Client {
                 // verbatim by this very log line ("myTurn true ... -> skipping") after ~50 corrupted
                 // benchmark games. A turn the server says is ours is ours.
                 boolean myTurn = isMyTurn();
+                // The one exception: the server refused our move and handed the same turn back. A walk-on is both a
+                // move and a deployment; it is tried on other hexes first and only left out once those run out
+                boolean isSimultaneous = getGame().getPhase().isSimultaneous(getGame());
+                if (myTurn && isRefusedDeploymentRestart(game.getTurnIndex(), e.getPreviousPlayerId(),
+                      isSimultaneous)) {
+                    startRefusedDeploymentOver();
+                } else if (myTurn && isRefusedTurnRestart(game.getTurnIndex(), e.getPreviousPlayerId(),
+                      isSimultaneous)) {
+                    startRefusedTurnOver();
+                }
                 boolean alreadySpawnedForThisTurn = (game.getTurnIndex() == lastCalculatedTurnIndex);
                 LOGGER.info("{}: turn change - phase {}, turnIndex {}, prevPlayer {}, me {}, "
                             + "myTurn {}, alreadySpawnedForThisTurn {} -> {}",
@@ -261,6 +413,10 @@ public abstract class BotClient extends Client {
                 LOGGER.info("{}: phase change {} -> {}, resetting lastCalculatedTurnIndex (was {})",
                       getName(), e.getOldPhase(), e.getNewPhase(), lastCalculatedTurnIndex);
                 lastCalculatedTurnIndex = -1;
+                refusedEntityIds.clear();
+                lastActedEntityId = Entity.NONE;
+                lastActedTurnIndex = -1;
+                refusedDeploymentTracker.reset();
                 rerolledInitiative = false;
                 if (!getGame().getPhase().isLounge()) {
                     requestedTrains.clear();
@@ -485,16 +641,10 @@ public abstract class BotClient extends Client {
     protected abstract PhysicalOption calculatePhysicalTurn();
 
     /**
-     * Calculate what to do during the PRE_END_DECLARATIONS phase. This phase allows infantry to initiate
-     * building/vessel combat.
+     * Calculate what to do during the PRE_END_DECLARATIONS phase: the bot's infantry vs. infantry declarations, one
+     * per building it has a stake in.
      */
     protected abstract void calculatePreEndDeclarationsTurn();
-
-    /**
-     * Calculate what to do during the INFANTRY_VS_INFANTRY_COMBAT phase. This phase allows infantry to reinforce or
-     * withdraw from building/vessel combat.
-     */
-    protected abstract void calculateInfantryVsInfantryCombatTurn();
 
     protected Vector<EntityAction> calculatePointBlankShot(int firingEntityID, int targetID) {
         return new Vector<>();
@@ -514,6 +664,15 @@ public abstract class BotClient extends Client {
      * @throws NullPointerException if entity is NULL.
      */
     protected abstract MovePath continueMovementFor(Entity entity);
+
+    /**
+     * Called once a move has been chosen for this turn, whichever way it was chosen (the bot's own pick of which unit
+     * to move, a turn that names the unit, forced individual movement, or a bot's own take-off or landing path), and
+     * before it is sent. Does nothing here; a bot that remembers its moves overrides it.
+     *
+     * @param path the chosen move, or {@code null} when none was found
+     */
+    protected void onMovePathChosen(@Nullable MovePath path) {}
 
     protected abstract Vector<BoardLocation> calculateArtyAutoHitHexes();
 
@@ -541,11 +700,10 @@ public abstract class BotClient extends Client {
                   null;
 
             if (transport != null && transport.isPermanentlyImmobilized(true)) {
-                boolean stackingViolation = null !=
-                      Compute.stackingViolation(game,
+                boolean stackingViolation = Compute.stackingViolation(game,
                             currentEntity.getId(),
                             transport.getPosition(),
-                            currentEntity.climbMode());
+                                                                      currentEntity.climbMode()) != null;
                 boolean unloadFatal = currentEntity.isBoardProhibited(getGame().getBoard(transport)) ||
                       currentEntity.isLocationProhibited(transport.getPosition()) ||
                       currentEntity.isLocationDeadly(transport.getPosition());
@@ -692,7 +850,7 @@ public abstract class BotClient extends Client {
         try {
             switch (phase) {
                 case LOUNGE:
-                    sendChat(Messages.getString("BotClient.Hi"));
+                    sendChat(getLoungeGreeting());
                     break;
                 case DEPLOYMENT:
                     initialize();
@@ -726,17 +884,30 @@ public abstract class BotClient extends Client {
                     // the other three concealment systems, Nova CEWS and the radical heat sink. The end
                     // phase is the right moment because the turn's heat has been resolved by then, so
                     // each unit is being judged on the heat it actually finished the turn carrying.
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: {} heat equipment - start", getName(), phase);
                     heatEquipmentManager.manageOwnedUnits();
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: {} heat equipment - finished", getName(), phase);
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: {} end of turn processing - start", getName(), phase);
                     endOfTurnProcessing();
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: {} end of turn processing - finished", getName(),
+                          phase);
                     // intentional fallthrough: all reports must click "done", otherwise the game
                     // never moves on.
                 case INITIATIVE_REPORT:
-                    // Let bots use Tactical Genius
-                    if (decideToRerollInitiative()) {
+                    // Let bots use Tactical Genius. END_REPORT falls through to here, but the server only accepts a
+                    // reroll in the Initiative Report phase, so only decide then.
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: {} initiative reroll decision - start", getName(),
+                          phase);
+                    boolean rerollInitiative = phase.isInitiativeReport() && decideToRerollInitiative();
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: {} initiative reroll decision - finished, reroll={}",
+                          getName(), phase, rerollInitiative);
+                    if (rerollInitiative) {
                         rerolledInitiative = true;
                         sendRerollInitiativeRequest();
                     }
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: sending done for {}", getName(), phase);
                     sendDone(true);
+                    DONE_LEDGER_LOGGER.info("[DoneLedger] {}: done sent for {}", getName(), phase);
                     break;
                 case TARGETING_REPORT:
                 case MOVEMENT_REPORT:
@@ -751,7 +922,11 @@ public abstract class BotClient extends Client {
                     break;
                 case VICTORY:
                     runEndGame();
-                    sendChat(Messages.getString("BotClient.Bye"));
+                    // Signal done before disconnecting so the server's readiness check never has to wait on this
+                    // bot's socket closing, and skip the farewell chat so the disconnect does not race a chat
+                    // rebroadcast on other connection threads - the lock-contention/deadlock class from issue #8889
+                    // (see also mekhq#8240). Both Princess and CASPAR inherit this.
+                    sendDone(true);
                     die();
                     break;
                 default:
@@ -759,6 +934,8 @@ public abstract class BotClient extends Client {
             }
         } catch (Throwable t) {
             LOGGER.error(t, "changePhase");
+            DONE_LEDGER_LOGGER.error("[DoneLedger] {}: changePhase for {} threw: {}", getName(),
+                  phase, t.toString());
         }
     }
 
@@ -869,6 +1046,11 @@ public abstract class BotClient extends Client {
                         mp = calculateMoveTurn();
                     }
                 }
+                onMovePathChosen(mp);
+                if ((mp == null) && lastAttempt && (moverId == -1) && isMyTurn()) {
+                    // The bot found no unit to move, but the server is waiting on one; spend the turn on that one
+                    moverId = game.getFirstEntityNum(getMyTurn());
+                }
                 // MP can be null due to various factors in pathing.  Avoid derailing the bot if so.
                 if (mp != null) {
                     moveEntity(mp.getEntity().getId(), mp);
@@ -895,7 +1077,7 @@ public abstract class BotClient extends Client {
             } else if (game.getPhase().isPhysical()) {
                 PhysicalOption po = calculatePhysicalTurn();
                 // Bug #1072137: don't crash if the bot can't find a physical.
-                if (null != po) {
+                if (po != null) {
                     sendAttackData(po.attacker.getId(), po.getVector());
                 } else {
                     // Send a "no attack" to clear the game turn, if any.
@@ -919,8 +1101,6 @@ public abstract class BotClient extends Client {
                 calculatePrePhaseTurn();
             } else if (game.getPhase().isPreEndDeclarations()) {
                 calculatePreEndDeclarationsTurn();
-            } else if (game.getPhase().isInfantryVsInfantryCombat()) {
-                calculateInfantryVsInfantryCombatTurn();
             }
 
             return true;
@@ -936,6 +1116,19 @@ public abstract class BotClient extends Client {
      *       those flying above it.
      */
     public double getMassOfAllInBuilding(final Game game, final Coords coords, int boardId) {
+        return getMassOfAllInBuilding(game, coords, boardId, null);
+    }
+
+    /**
+     * @param countedUnit a unit the caller has already weighed, such as the unit moving, so its weight is not added a
+     *                    second time; {@code null} counts everyone
+     *
+     * @return The total weight of all units other than {@code countedUnit} in or on the building or bridge (but not
+     *       fuel tank) at the given map location. If the given position doesn't exist, returns 0. Only units weighing
+     *       on the building count, not those flying above it.
+     */
+    public double getMassOfAllInBuilding(final Game game, final Coords coords, int boardId,
+          @Nullable Entity countedUnit) {
         double mass = 0;
 
         // Add the mass of anyone else standing in/on this building.
@@ -944,6 +1137,9 @@ public abstract class BotClient extends Client {
             int buildingElevation = hex.terrainLevel(Terrains.BLDG_ELEV);
             int bridgeElevation = hex.terrainLevel(Terrains.BRIDGE_ELEV);
             for (Entity unit : game.getEntitiesVector(coords, boardId)) {
+                if ((countedUnit != null) && (unit.getId() == countedUnit.getId())) {
+                    continue;
+                }
                 //FIXME: This looks like a unit standing under a bridge would be inlcuded in the weight
                 if (buildingElevation >= unit.getElevation() || bridgeElevation >= unit.getElevation()) {
                     mass += unit.getWeight();
@@ -961,22 +1157,19 @@ public abstract class BotClient extends Client {
     protected @Nullable Coords getFirstValidCoords(Entity deployedUnit, List<Coords> possibleDeployCoords) {
         // Check all of the hexes in order.
         for (Coords dest : possibleDeployCoords) {
-            Entity violation = Compute.stackingViolation(game,
-                  deployedUnit,
-                  dest,
-                  deployedUnit.getElevation(),
-                  dest,
-                  null,
-                  deployedUnit.climbMode(),
-                  true);
             // Ignore coords that could cause a stacking violation
-            if (violation != null) {
+            if (isBlockedByKnownUnit(deployedUnit, dest)) {
+                continue;
+            }
+
+            // Ignore coords the server already refused this phase, such as a hex holding an enemy we cannot see
+            if (refusedDeploymentTracker.isRefusedLocation(dest, deployedUnit.getBoardId())) {
                 continue;
             }
 
             // Make sure we don't overload any buildings in this hex.
             IBuilding building = game.getBoard(deployedUnit).getBuildingAt(dest);
-            if (null != building) {
+            if (building != null) {
                 double mass = getMassOfAllInBuilding(game, dest, deployedUnit.getBoardId()) + deployedUnit.getWeight();
                 if (mass > building.getCurrentCF(dest)) {
                     continue;
@@ -988,6 +1181,54 @@ public abstract class BotClient extends Client {
 
         // If NONE of them are acceptable, then just return null.
         return null;
+    }
+
+    /**
+     * Whether a unit this bot knows about stops the given unit deploying to a hex. The bot's own hidden units and
+     * those of its allies count, as the server refuses to stack on them. A hidden enemy does not: the bot has not
+     * found it, so it must not steer around it.
+     *
+     * @param deployedUnit the unit being deployed
+     * @param dest         the hex to check
+     *
+     * @return {@code true} if deploying there would break stacking with a unit the bot is allowed to know about
+     */
+    boolean isBlockedByKnownUnit(Entity deployedUnit, Coords dest) {
+        Entity blocker = findDeploymentStackingViolation(deployedUnit, dest, false);
+        if (blocker == null) {
+            return false;
+        }
+        boolean isUndiscoveredEnemy = blocker.isHidden() && blocker.isEnemyOf(deployedUnit);
+        if (isUndiscoveredEnemy) {
+            return findDeploymentStackingViolation(deployedUnit, dest, true) != null;
+        }
+        return true;
+    }
+
+    private @Nullable Entity findDeploymentStackingViolation(Entity deployedUnit, Coords dest, boolean ignoreHidden) {
+        return Compute.stackingViolation(game,
+              deployedUnit,
+              dest,
+              deployedUnit.getElevation(),
+              dest,
+              null,
+              deployedUnit.climbMode(),
+              ignoreHidden);
+    }
+
+    /**
+     * A tractor's whole train has to land in its deployment zone, so a hex only counts when at least one facing lets
+     * every trailer fit. A unit that tows nothing always fits.
+     *
+     * @param entity  the unit being deployed
+     * @param coords  the candidate hex for it
+     * @param boardId the board being deployed to
+     *
+     * @return {@code true} if the unit and any train it tows fit with it in this hex
+     */
+    private boolean trainFitsAt(Entity entity, Coords coords, int boardId) {
+        return entity.getAllTowedUnits().isEmpty()
+              || TrainLayout.hasLegalDeploymentFacing(game, entity, coords, boardId);
     }
 
     protected List<Coords> getStartingCoordsArray(Entity deployed_ent) {
@@ -1011,11 +1252,17 @@ public abstract class BotClient extends Client {
                             ((deployed_ent.isAirborne() || deployed_ent.getMovementMode().isHoverVTOLOrWiGE()) ?
                                   deployed_ent.getElevation() :
                                   0)) &&
-                      !deployed_ent.isLocationDeadly(c)) {
+                      !deployed_ent.isLocationDeadly(c) &&
+                      trainFitsAt(deployed_ent, c, board.getBoardId())) {
                     validCoords.add(new RankedCoords(c, 0));
                 }
             }
         }
+
+        LOGGER.info("{}: {} valid deployment hexes for {}.",
+                    getName(),
+                    validCoords.size(),
+              deployed_ent.getDisplayName());
 
         // Randomize hexes to prevent clumping at the upper-left corner on
         // very flat maps
@@ -1267,7 +1514,8 @@ public abstract class BotClient extends Client {
         // edge,
         // even when considering terrain destruction
         // attempt to deploy in the biggest area this unit can access instead
-        if (highestFitness < -10) {
+        // (a unit that cannot move accesses no area, so the size of one says nothing about the hex)
+        if ((highestFitness < -10) && !cannotMove(deployed_ent)) {
             for (RankedCoords rc : validCoords) {
                 rc.fitness += getClusterTracker().getBoardClusterSize(deployed_ent, rc.coords, false);
             }
@@ -1285,6 +1533,18 @@ public abstract class BotClient extends Client {
     }
 
     /**
+     * Whether a unit can neither walk nor jump, such as a building or an emplacement. Deployment scores built on where a
+     * unit can go from a hex, such as edge access or open paths around it, mean nothing for such a unit.
+     *
+     * @param entity the unit being deployed
+     *
+     * @return {@code true} if the unit has no walking or jumping movement
+     */
+    protected static boolean cannotMove(Entity entity) {
+        return (entity.getWalkMP() == 0) && (entity.getAnyTypeMaxJumpMP() == 0);
+    }
+
+    /**
      * Determines if the given entity has reasonable access to the "opposite" edge of the board from its current
      * position. Returns 0 if this can be accomplished without destroying any terrain, -50 if this can be accomplished
      * but terrain must be destroyed, -100 if this cannot be accomplished at all
@@ -1292,6 +1552,10 @@ public abstract class BotClient extends Client {
     private int calculateEdgeAccessFitness(Entity entity, Board board) {
         // Flying units can always get anywhere
         if (entity.isAirborne() || entity instanceof VTOL) {
+            return 0;
+        }
+        // A unit that cannot move is never going anywhere, from any hex
+        if (cannotMove(entity)) {
             return 0;
         }
 
@@ -1316,8 +1580,8 @@ public abstract class BotClient extends Client {
             return 0;
         }
         int potentialDmg = (int) Math.ceil((double) building.getCurrentCF(coords) / 10);
-        boolean aptGunnery = entity.hasAbility(OptionsConstants.PILOT_APTITUDE_GUNNERY);
-        double oddsTakeDmg = 1 - (Compute.oddsAbove(entity.getCrew().getPiloting(), aptGunnery) / 100);
+        boolean hasNaturalAptitudePiloting = entity.isUseNaturalAptitudePiloting();
+        double oddsTakeDmg = 1 - (Compute.oddsAbove(entity.getCrew().getPiloting(), hasNaturalAptitudePiloting) / 100);
         return potentialDmg * oddsTakeDmg;
     }
 
@@ -1346,7 +1610,6 @@ public abstract class BotClient extends Client {
             return 0.0f;
         }
 
-        boolean naturalAptGunnery = attacker.hasAbility(OptionsConstants.PILOT_APTITUDE_GUNNERY);
         Mounted<?> weapon = attacker.getEquipment(weaponAttackAction.getWeaponId());
         ToHitData hitData = weaponAttackAction.toHit(game, allECMInfo);
         if (hitData.getValue() > 12) {
@@ -1357,7 +1620,8 @@ public abstract class BotClient extends Client {
         if (hitData.getValue() == TargetRoll.AUTOMATIC_SUCCESS) {
             fChance = 1.0f;
         } else {
-            fChance = (float) Compute.oddsAbove(hitData.getValue(), naturalAptGunnery) / 100.0f;
+            boolean isUseNaturalAptitude = attacker.isUseNaturalAptitudeGunnery(game, weaponAttackAction);
+            fChance = (float) Compute.oddsAbove(hitData.getValue(), isUseNaturalAptitude) / 100.0f;
         }
 
         // TODO : update for BattleArmor.
@@ -1485,22 +1749,22 @@ public abstract class BotClient extends Client {
     protected void deployMinefields() {
     	MinefieldDeploymentPlanner mdp = new MinefieldDeploymentPlanner(getLocalPlayer(), getGame());
     	Vector<Minefield> deployedMinefields = new Vector<>();
-    	
+
     	// cycle through all possible mine field types
     	for (int minefieldType = 0; minefieldType < Minefield.TYPE_SIZE; minefieldType++) {
     		int minesToPlace = getLocalPlayer().getMinefieldCount(minefieldType);
-    		
+
     		// avoid unnecessary loops and evaluations
     		if (minesToPlace <= 0) {
     			continue;
     		}
-    		
-    		Map<Double, List<Coords>> potentialCoords = 
-    				mdp.getBucketedCandidateCoords(minefieldType, getBoard());    		    		
-    		
+
+            Map<Double, List<Coords>> potentialCoords =
+                  mdp.getBucketedCandidateCoords(minefieldType, getBoard());
+
     		// complicated loop:
     		// while we have mines to place (minesToPlace > 0)
-    		// AND we have buckets left with coordinates in them, place mines.    		
+            // AND we have buckets left with coordinates in them, place mines.
     		bucketloop:
     		for (double bucket : potentialCoords.keySet()) {
     			for (Coords coords : potentialCoords.get(bucket)) {
@@ -1508,10 +1772,10 @@ public abstract class BotClient extends Client {
 	    			// but hardly fair when players may be bound by scenario restrictions
 	    			// while the bot is not
 	    			int density = Compute.randomIntInclusive(30) + 5;
-	    			
-	    			Minefield minefield;
-	    			
-	    			// vibrabombs require a "setting"
+
+                    Minefield minefield;
+
+                    // vibrabombs require a "setting"
 	    			if (minefieldType != Minefield.TYPE_VIBRABOMB) {
 	    				minefield = Minefield.createMinefield(coords,
 	    					getLocalPlayer().getId(),
@@ -1524,22 +1788,22 @@ public abstract class BotClient extends Client {
 	    						density,
 	    						mdp.getVibrabombSetting(),
 	    						false,
-	    						0);	    						
+                              0);
 	    			}
-	    			
-	    			deployedMinefields.add(minefield);
+
+                    deployedMinefields.add(minefield);
 	    			mdp.markMinePlacement(coords);
-	    			
-	    			minesToPlace--;
-	    			
-	    			// if we run out of mines to place, break out of both loops
+
+                    minesToPlace--;
+
+                    // if we run out of mines to place, break out of both loops
 	    			if (minesToPlace == 0) {
 	    				break bucketloop;
 	    			}
     			}
     		}
     	}
-    	
+
         performMinefieldDeployment(deployedMinefields);
     }
 
@@ -1571,7 +1835,7 @@ public abstract class BotClient extends Client {
     public String receiveReport(List<Report> reports) {
         return "";
     }
-    
+
     /**
      * In addition to handling the entity update normally, the bot needs to decide
      * if it should activate its hidden units
@@ -1579,20 +1843,20 @@ public abstract class BotClient extends Client {
     @Override
     protected void receiveEntityUpdate(Packet packet) throws InvalidPacketDataException {
     	super.receiveEntityUpdate(packet);
-    	
-    	if (this.getGame().getPhase() == GamePhase.MOVEMENT) {
+
+        if (this.getGame().getPhase() == GamePhase.MOVEMENT) {
     		int entityIndex = packet.getIntValue(0);
     		revealEntities(entityIndex);
     	}
     }
-    
+
     /**
      * Given an entity that just moved, decide if I should reveal any entities in response
      */
     protected void revealEntities(int movedEntityID) {
     	// default does nothing
     }
-    
+
     /**
      * Let the bot decide whether to reroll initiative based on report info
      *

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2018-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2018-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -53,11 +53,11 @@ import java.util.stream.Collectors;
 
 import freemarker.template.Template;
 import freemarker.template.TemplateMethodModelEx;
+import jakarta.annotation.Nullable;
 import megamek.client.ui.util.ViewFormatting;
 import megamek.common.Configuration;
 import megamek.common.CriticalSlot;
 import megamek.common.Messages;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.battlefieldSupport.BattlefieldSupportAsset;
 import megamek.common.bays.Bay;
@@ -69,6 +69,7 @@ import megamek.common.equipment.WeaponType;
 import megamek.common.options.IOption;
 import megamek.common.options.IOptionGroup;
 import megamek.common.options.Quirks;
+import megamek.common.preference.PreferenceManager;
 import megamek.common.units.*;
 import megamek.common.units.System;
 import megamek.common.util.fileUtils.MegaMekFile;
@@ -84,12 +85,18 @@ import megamek.logging.MMLogger;
 public class TROView {
     private static final MMLogger logger = MMLogger.create(TROView.class);
 
+    /** The template model keys holding the narrative fluff text, as opposed to the technical fluff. */
+    private static final List<String> FLUFF_TEXT_KEYS = List.of("fluffOverview", "fluffCapabilities",
+          "fluffDeployment", "fluffHistory");
+
     private Template template;
     private final Map<String, Object> model = new HashMap<>();
     private final EntityVerifier verifier = EntityVerifier
           .getInstance(new MegaMekFile(Configuration.unitsDir(), EntityVerifier.CONFIG_FILENAME).getFile());
 
     private boolean includeFluff = true;
+
+    private boolean includeFluffText = PreferenceManager.getClientPreferences().getShowUnitFluffText();
 
     protected TROView() {
     }
@@ -120,7 +127,7 @@ public class TROView {
         } else {
             view = new TROView();
         }
-        if (null != view.getTemplateFileName(formatting == ViewFormatting.HTML)) {
+        if (view.getTemplateFileName(formatting == ViewFormatting.HTML) != null) {
             try {
                 view.template = TemplateConfiguration.getInstance()
                       .getTemplate("tro/" + view.getTemplateFileName(formatting == ViewFormatting.HTML));
@@ -156,11 +163,16 @@ public class TROView {
      */
     @Nullable
     public String processTemplate() {
-        if (null != template) {
+        if (template != null) {
             model.put("includeFluff", includeFluff);
+            Map<String, Object> templateModel = model;
+            if (!includeFluffText) {
+                templateModel = new HashMap<>(model);
+                templateModel.keySet().removeAll(FLUFF_TEXT_KEYS);
+            }
             try (final ByteArrayOutputStream os = new ByteArrayOutputStream();
                   final Writer out = new OutputStreamWriter(os)) {
-                template.process(model, out);
+                template.process(templateModel, out);
                 return os.toString();
             } catch (Exception ex) {
                 logger.error("", ex);
@@ -401,7 +413,7 @@ public class TROView {
                     }
                 }
             }
-            if (null == val) {
+            if (val == null) {
                 val = String.valueOf(provider.apply(entity, locs[0]));
             }
             for (final int loc : locs) {
@@ -430,7 +442,7 @@ public class TROView {
                     }
                 }
             }
-            if (null == val) {
+            if (val == null) {
                 val = formatArmorType(entity.getArmorType(locs[0]), true);
             }
             for (final int loc : locs) {
@@ -569,7 +581,7 @@ public class TROView {
             final Map<String, Double> fixedWeight = new HashMap<>();
             for (int slot = 0; slot < entity.getNumberOfCriticalSlots(loc); slot++) {
                 final CriticalSlot crit = entity.getCritical(loc, slot);
-                if (null == crit) {
+                if (crit == null) {
                     remaining++;
                 } else if ((crit.getType() == CriticalSlot.TYPE_SYSTEM)
                       && showFixedSystem(entity, crit.getIndex(), loc)) {
@@ -647,7 +659,7 @@ public class TROView {
                 continue;
             }
             final BayData bayData = BayData.getBayType(bay);
-            if (null != bayData) {
+            if (bayData != null) {
                 final Map<String, Object> bayRow = new HashMap<>();
                 bayRow.put("name", bayData.getDisplayName());
                 if (bayData.isCargoBay()) {
@@ -824,6 +836,24 @@ public class TROView {
      */
     public boolean getIncludeFluff() {
         return includeFluff;
+    }
+
+    /**
+     * Sets whether to include the narrative fluff text (overview, capabilities, deployment and history). Unlike
+     * {@link #setIncludeFluff(boolean)}, this keeps the technical fluff such as the engine, armor and manufacturers.
+     * Defaults to {@link megamek.common.preference.ClientPreferences#getShowUnitFluffText()}.
+     *
+     * @param includeFluffText Whether to include the narrative fluff text
+     */
+    public void setIncludeFluffText(boolean includeFluffText) {
+        this.includeFluffText = includeFluffText;
+    }
+
+    /**
+     * @return Whether the narrative fluff text will be included when processing the template
+     */
+    public boolean getIncludeFluffText() {
+        return includeFluffText;
     }
 
     /**

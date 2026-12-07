@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2005 - Ben Mazur (bmazur@sev.org)
- * Copyright (C) 2008-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2008-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -43,12 +43,12 @@ import megamek.common.enums.TechBase;
 import megamek.common.enums.TechRating;
 import megamek.common.equipment.AmmoType;
 import megamek.common.equipment.enums.BombType.BombTypeEnum;
-import megamek.common.weapons.missiles.thunderbolt.ThunderboltWeapon;
+import megamek.common.weapons.bombs.CapitalRangeBombMissileWeapon;
 
 /**
  * @author Jay Lawson
  */
-public class ISASMissileWeapon extends ThunderboltWeapon {
+public class ISASMissileWeapon extends CapitalRangeBombMissileWeapon {
 
     /**
      *
@@ -89,8 +89,6 @@ public class ISASMissileWeapon extends ThunderboltWeapon {
         this.missileArmor = 30;
         rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 170);
         techAdvancement.setTechBase(TechBase.IS)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.D)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.F, AvailabilityValue.E)
               .setISAdvancement(3071, 3075, DATE_NONE, DATE_NONE, DATE_NONE)

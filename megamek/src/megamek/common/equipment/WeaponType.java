@@ -243,7 +243,6 @@ import megamek.common.weapons.infantry.support.recoillessRifle.InfantrySupportRe
 import megamek.common.weapons.infantry.support.recoillessRifle.InfantrySupportRecoillessRifleMediumWeapon;
 import megamek.common.weapons.infantry.support.srm.InfantrySupportSRMHeavyWeapon;
 import megamek.common.weapons.infantry.support.srm.InfantrySupportSRMLightWeapon;
-import megamek.common.weapons.infantry.support.srm.InfantrySupportSRMStandardInfernoWeapon;
 import megamek.common.weapons.infantry.support.srm.InfantrySupportSRMStandardWeapon;
 import megamek.common.weapons.lasers.clan.CLERLaserMicro;
 import megamek.common.weapons.lasers.clan.CLPulseLaserMicro;
@@ -586,7 +585,7 @@ public class WeaponType extends EquipmentType {
     public static final WeaponTypeFlag F_MISSILE = WeaponTypeFlag.F_MISSILE;
     // for Arrow IV
     public static final WeaponTypeFlag F_ARROW_IV = WeaponTypeFlag.F_ARROW_IV;
-    
+
     // fires
     public static final WeaponTypeFlag F_PLASMA = WeaponTypeFlag.F_PLASMA;
     public static final WeaponTypeFlag F_INCENDIARY_NEEDLES = WeaponTypeFlag.F_INCENDIARY_NEEDLES;
@@ -602,7 +601,7 @@ public class WeaponType extends EquipmentType {
     public static final WeaponTypeFlag F_NARC = WeaponTypeFlag.F_NARC;
     public static final WeaponTypeFlag F_GAUSS = WeaponTypeFlag.F_GAUSS;
     public static final WeaponTypeFlag F_HVAC = WeaponTypeFlag.F_HVAC;
-    
+
 
     // War of 3039 prototypes
     public static final WeaponTypeFlag F_PROTOTYPE = WeaponTypeFlag.F_PROTOTYPE;
@@ -696,6 +695,8 @@ public class WeaponType extends EquipmentType {
     /** Missile weapon that can be linked to an Artemis fire control system */
     public static final WeaponTypeFlag F_ARTEMIS_COMPATIBLE = WeaponTypeFlag.F_ARTEMIS_COMPATIBLE;
     public static final WeaponTypeFlag F_PPC_CAPACITOR_COMPATIBLE = WeaponTypeFlag.F_PPC_CAPACITOR_COMPATIBLE;
+    /** Inner Sphere standard or ER laser that a RISC Laser Pulse Module can modify (IO:AE p. 87) */
+    public static final WeaponTypeFlag F_RISC_LASER_PULSE_COMPATIBLE = WeaponTypeFlag.F_RISC_LASER_PULSE_COMPATIBLE;
 
     public static final WeaponTypeFlag S_IMPROVED = WeaponTypeFlag.S_IMPROVED;
 
@@ -749,6 +750,20 @@ public class WeaponType extends EquipmentType {
     public static final int CLASS_THUNDERBOLT = 27;
     public static final int CLASS_MORTAR = 28;
 
+    /**
+     * Not a row on the Non-Infantry Weapon Damage Against Infantry Table (TW p.217) but the instruction to skip that
+     * table entirely and apply the attack's damage point for point, the way damage from another infantry unit is
+     * applied (TW p.216). A flammable toxic atmosphere does this to every non-area-effect attack on conventional
+     * infantry (TO:AR p.54).
+     */
+    public static final int WEAPON_INFANTRY_ORIGIN = -1;
+    /**
+     * The Area-Effect row of the Non-Infantry Weapon Damage Against Infantry Table (TW p.217), which kills
+     * {@code Damage Value / .5} troopers. MegaMek resolves area-effect attacks on infantry by doubling the damage
+     * rather than by a row of this ladder, so the row has no ordinary constant; this one exists for the flammable
+     * tainted atmosphere, which shifts an attack two rows down the table and caps it here (TO:AR p.54).
+     */
+    public static final int WEAPON_AREA_EFFECT_INFANTRY = -2;
     public static final int WEAPON_DIRECT_FIRE = 0;
     public static final int WEAPON_CLUSTER_BALLISTIC = 1;
     public static final int WEAPON_PULSE = 2;
@@ -1122,8 +1137,22 @@ public class WeaponType extends EquipmentType {
         return baDamageClass;
     }
 
+    /**
+     * Returns {@code true} if this weapon uses the capital range brackets (12/24/40/50) when fired in aerospace
+     * combat, and {@code false} if it uses the standard brackets (6/12/20/25).
+     *
+     * <p>This usually matches {@link #isCapital()}, but range scale and damage scale are separate. Some bomb missiles
+     * deal standard damage at capital ranges (TO:AuE p. 169-171), and the Alamo deals capital damage at standard
+     * ranges (IO:AE p. 169). Those weapons override this method.</p>
+     *
+     * @return {@code true} to use the capital range brackets
+     */
+    public boolean usesCapitalRangeBrackets() {
+        return isCapital();
+    }
+
     public int[] getATRanges() {
-        if (isCapital()) {
+        if (usesCapitalRangeBrackets()) {
             return new int[] { Integer.MIN_VALUE, 12, 24, 40, 50 };
         }
         return new int[] { Integer.MIN_VALUE, 6, 12, 20, 25 };
@@ -1167,6 +1196,14 @@ public class WeaponType extends EquipmentType {
 
     public boolean isCapital() {
         return capital;
+    }
+
+    /** The capital and sub-capital direct-fire gun bays allowed to bracket (SO pp. 87-88). */
+    public boolean canBracketFire() {
+        return switch (getAtClass()) {
+            case CLASS_CAPITAL_LASER, CLASS_CAPITAL_PPC, CLASS_CAPITAL_AC, CLASS_CAPITAL_GAUSS -> true;
+            default -> false;
+        };
     }
 
     public boolean isSubCapital() {
@@ -1864,11 +1901,6 @@ public class WeaponType extends EquipmentType {
         EquipmentType.addType(new InfantryRifleLaserWeapon());
         EquipmentType.addType(new InfantrySupportLRMWeapon());
         EquipmentType.addType(new InfantrySupportLRMInfernoWeapon());
-        // Retired by the TechManual pp. 350-352 errata, which deletes the SRM Launcher (Inferno Ammo) rows
-        // outright. No unit file mounts this one, so it is withdrawn rather than left to confuse players. The
-        // class is kept so the decision stays reversible; see InfantrySupportSRMStandardInfernoWeapon for why
-        // the two-shot version is still registered.
-        // EquipmentType.addType(new InfantrySupportSRMLightInfernoWeapon());
         EquipmentType.addType(new InfantrySupportPortableFlamerWeapon());
         EquipmentType.addType(new InfantryTWFlamerWeapon());
 
@@ -2226,10 +2258,7 @@ public class WeaponType extends EquipmentType {
         EquipmentType.addType(new InfantrySupportRocketLauncherLAWWeapon());
         EquipmentType.addType(new InfantrySupportRocketLauncherVLAWWeapon());
         EquipmentType.addType(new InfantrySupportSRMStandardWeapon());
-        EquipmentType.addType(new InfantrySupportSRMStandardInfernoWeapon());
         EquipmentType.addType(new InfantrySupportSRMHeavyWeapon());
-        // Retired by the TechManual pp. 350-352 errata, as with the light version above. No unit file mounts it.
-        // EquipmentType.addType(new InfantrySupportSRMHeavyInfernoWeapon());
         EquipmentType.addType(new InfantrySupportSRMLightWeapon());
         EquipmentType.addType(new InfantrySupportLaserWeapon());
         EquipmentType.addType(new InfantrySupportERLaserWeapon());

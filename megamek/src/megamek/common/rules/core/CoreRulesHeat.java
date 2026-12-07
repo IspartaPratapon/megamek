@@ -33,23 +33,33 @@ package megamek.common.rules.core;
  */
 
 
+import java.util.ArrayList;
+
+import jakarta.annotation.Nullable;
 import megamek.common.CriticalSlot;
-import megamek.common.annotations.Nullable;
 import megamek.common.equipment.AmmoType;
 import megamek.common.equipment.Mounted;
 import megamek.common.rules.RulesHeat;
-
-import java.util.ArrayList;
 
 public class CoreRulesHeat extends RulesHeat {
 
     /**
      * {@inheritDoc}
-     * Attempts to stand do not generate heat Core p.100
+     * Attempts to stand do not generate heat (Core p.102 Movement Heat, p.51 Standing Up)
      */
     @Override
     public int standingHeat() {
         return 0;
+    }
+
+    /**
+     * {@inheritDoc}
+     * The Core Rules roll 2D6 against the Shutdown Avoid Target Number, Core p.104, and have no Avoiding Shutdown rule
+     * of their own. The Tactical Operations rule, TO:AR p.102, is still played on top of them when its option is on.
+     */
+    @Override
+    public boolean usesAvoidingShutdown(boolean avoidingShutdownOption) {
+        return avoidingShutdownOption;
     }
 
     /**
@@ -106,7 +116,7 @@ public class CoreRulesHeat extends RulesHeat {
             Mounted<?> mounted = cs.getMount();
             AmmoType ammoType = (AmmoType) mounted.getType();
 
-            // TW page 160, compare one rack's
+            // Core p.107 (TW p.160), compare one rack's
             // damage. Ties go to most rounds.
             int newRack = ammoType.getDamagePerShot() * ammoType.getRackSize();
             int newDamage = mounted.getExplosionDamage();

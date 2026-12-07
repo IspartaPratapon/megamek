@@ -41,8 +41,13 @@ import java.awt.FlowLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
-import java.awt.event.*;
-import java.awt.image.BufferedImage;
+import java.awt.event.ItemEvent;
+import java.awt.event.ItemListener;
+import java.awt.event.KeyEvent;
+import java.awt.event.KeyListener;
+import java.awt.event.MouseEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.File;
 import java.io.IOException;
 import java.net.MalformedURLException;
@@ -56,7 +61,6 @@ import java.util.*;
 import java.util.function.Consumer;
 import javax.swing.*;
 import javax.swing.UIManager.LookAndFeelInfo;
-import javax.swing.border.EmptyBorder;
 import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 import javax.swing.event.MouseInputAdapter;
@@ -72,9 +76,7 @@ import megamek.client.ui.clientGUI.UITheme;
 import megamek.client.ui.clientGUI.UnitDisplayOrderPreferences;
 import megamek.client.ui.comboBoxes.MMComboBox;
 import megamek.client.ui.dialogs.helpDialogs.HelpDialog;
-import megamek.client.ui.dialogs.minimap.MinimapPanel;
 import megamek.client.ui.dialogs.unitDisplay.UnitDisplayPanel;
-import megamek.client.ui.models.FileNameComboBoxModel;
 import megamek.client.ui.panels.CommonSettingsPane;
 import megamek.client.ui.panels.phaseDisplay.DeploymentDisplay;
 import megamek.client.ui.panels.phaseDisplay.FiringDisplay;
@@ -95,16 +97,13 @@ import megamek.client.ui.util.KeyCommandBind;
 import megamek.client.ui.util.PlayerColour;
 import megamek.client.ui.util.UIUtil;
 import megamek.client.ui.widget.SkinXMLHandler;
-import megamek.codeUtilities.MathUtility;
 import megamek.common.Configuration;
 import megamek.common.KeyBindParser;
 import megamek.common.enums.GamePhase;
 import megamek.common.enums.WeaponSortOrder;
-import megamek.common.loaders.MapSettings;
+import megamek.common.equipment.SensorFamily;
 import megamek.common.preference.ClientPreferences;
 import megamek.common.preference.PreferenceManager;
-import megamek.common.util.BoardUtilities;
-import megamek.common.util.fileUtils.MegaMekFile;
 import megamek.logging.MMLogger;
 
 /**
@@ -128,6 +127,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private static final int BEHAVIOR_OPTION_COLUMNS = 2;
     private static final int SLIDER_VALUE_COLUMNS = 5;
     private static final int UNIT_DISPLAY_ORDER_COLUMNS = 3;
+    private static final int SENSOR_PREFERENCE_COLUMNS = 3;
     private static final int BUTTON_ORDER_COLUMNS = 4;
     private static final String REORDER_LIST_CELL_WIDTH = "CommonSettingsDialog.reorderListCellWidth";
 
@@ -192,6 +192,12 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private final JCheckBox nagForSprint = new JCheckBox(Messages.getString("CommonSettingsDialog.nagForSprint"));
     private final JCheckBox nagForOddSizedBoard =
           new JCheckBox(Messages.getString("CommonSettingsDialog.nagForOddSizedBoard"));
+    private final JCheckBox nagForDoomedDeployment = new JCheckBox(Messages.getString(
+          "CommonSettingsDialog.nagForDoomedDeployment"));
+    private final JCheckBox nagForDoomedMove = new JCheckBox(Messages.getString(
+          "CommonSettingsDialog.nagForDoomedMove"));
+    private final JCheckBox nagForAutoEject = new JCheckBox(Messages.getString(
+          "CommonSettingsDialog.nagForAutoEject"));
     private final JCheckBox animateMove = new JCheckBox(Messages.getString("CommonSettingsDialog.animateMove"));
     private final JCheckBox showWrecks = new JCheckBox(Messages.getString("CommonSettingsDialog.showWrecks"));
     private final JCheckBox chkHighQualityGraphics = new JCheckBox(Messages.getString(
@@ -211,6 +217,8 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private JComboBox<String> unitStartChar;
     private JSpinner maxPathfinderTime;
     private final JCheckBox getFocus = new JCheckBox(Messages.getString("CommonSettingsDialog.getFocus"));
+    private final JCheckBox expandOptionSections = new JCheckBox(
+          Messages.getString("CommonSettingsDialog.expandOptionSections"));
     private JSlider guiScale;
     private ColourSelectorButton csbWarningColor;
     private ColourSelectorButton csbCautionColor;
@@ -229,9 +237,12 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private JTextField tfSoundMuteChatFileName;
     private final JCheckBox soundMuteMyTurn = new JCheckBox(Messages.getString("CommonSettingsDialog.soundMuteMyTurn"));
     private JTextField tfSoundMuteMyTurnFileName;
+    private final JCheckBox soundPrompt = new JCheckBox(Messages.getString("CommonSettingsDialog.soundPrompt"));
     private final JCheckBox soundMuteOthersTurn = new JCheckBox(Messages.getString(
           "CommonSettingsDialog.soundMuteOthersTurn"));
     private JTextField tfSoundMuteOthersFileName;
+    private final JCheckBox soundMutePing = new JCheckBox(Messages.getString("CommonSettingsDialog.soundMutePing"));
+    private JTextField tfSoundMutePingFileName;
 
     private JTextField userDir;
     private JTextField mmlPath;
@@ -252,11 +263,15 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private final JCheckBox showUnitId = new JCheckBox(Messages.getString("CommonSettingsDialog.showUnitId"));
     private final JCheckBox showAutoResolvePanel = new JCheckBox(Messages.getString(
           "CommonSettingsDialog.showAutoResolvePanel"));
+    private final JCheckBox pauseBotGamesAtStart = new JCheckBox(Messages.getString(
+          "CommonSettingsDialog.pauseBotGamesAtStart"));
     private JComboBox<String> favoritePrincessBehaviorSetting;
     private JComboBox<String> displayLocale;
     private final SettingsCheckBox showIPAddressesInChat = createShowIpAddressesInChatCheckBox();
     private final JCheckBox spritesOnly = new JCheckBox(Messages.getString(
         "CommonSettingsDialog.spritesOnly"));
+    private final JCheckBox showUnitFluffText = new JCheckBox(Messages.getString(
+        "CommonSettingsDialog.showUnitFluffText"));
     private final JCheckBox showDamageLevel = new JCheckBox(Messages.getString("CommonSettingsDialog.showDamageLevel"));
     private final JCheckBox showDamageDecal = new JCheckBox(Messages.getString("CommonSettingsDialog.showDamageDecal"));
     private final JCheckBox showMapSheets = new JCheckBox(Messages.getString("CommonSettingsDialog.showMapsheets"));
@@ -375,6 +390,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
           Messages.getString("CommonSettingsDialog.gifGameSummaryRecording.always"),
           Messages.getString("CommonSettingsDialog.gifGameSummaryRecording.ask"),
           Messages.getString("CommonSettingsDialog.gifGameSummaryRecording.never") });
+    private final JTextField gifSaveDirectory = new JTextField(20);
     private final JCheckBox showUnitDisplayNamesOnMinimap = new JCheckBox(Messages.getString(
           "CommonSettingsDialog.showUnitDisplayNamesOnMinimap.name"));
     private JComboBox<String> skinFiles;
@@ -390,6 +406,9 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private JCheckBox advancedShowDrawTime;
     private JCheckBox advancedSkipSavePrompt;
     private JCheckBox advancedSaveLobbyOnStart;
+    private JSpinner advancedLobbyBackupsToKeep;
+    /** Upper limit of the "Lobby backups to keep" field; {@code 0} means keep every backup. */
+    private static final int MAX_LOBBY_BACKUPS_TO_KEEP = 1000;
 
     // Button order
     private DefaultListModel<StatusBarPhaseDisplay.PhaseCommand> movePhaseCommands;
@@ -400,11 +419,14 @@ public class CommonSettingsDialog extends AbstractButtonDialog
 
     // Unit Display order
     private final DefaultListModel<String> unitDisplayNonTabbed = new DefaultListModel<>();
+
+    // Sensor preference order, most preferred first
+    private final DefaultListModel<SensorFamily> sensorPreferenceOrder = new DefaultListModel<>();
+    private final SettingsButton defaultSensorPreferenceButton = createSensorPreferenceResetButton();
     private final StatusBarPhaseDisplay.CommandComparator cmdComp = new StatusBarPhaseDisplay.CommandComparator();
 
     private JComboBox<String> tileSetChoice;
     private List<String> tileSets;
-    private MMComboBox<String> minimapTheme;
 
     private final SettingsCheckBox keyBindTabNavigation = createKeyBindTabNavigationControl();
     private final SettingsButton defaultKeyBindButton = createKeyBindResetButton();
@@ -596,6 +618,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     private int savedFovDarkenAlpha;
     private int savedNumStripesSlider;
     private int savedMovePathPersistenceOnMiniMap;
+    private CommonSettingsPane settingsPane;
 
     /**
      * Constructs the Client Settings Dialog with a {@link ClientGUI} (used within the client, i.e. in lobby and game).
@@ -603,6 +626,18 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     public CommonSettingsDialog(JFrame owner, ClientGUI cg) {
         this(owner);
         clientgui = cg;
+    }
+
+    public CommonSettingsDialog(JFrame owner,
+                                ClientGUI cg,
+                                String routeId) {
+        this(owner);
+        clientgui = cg;
+        settingsPane.selectRoute(routeId);
+    }
+
+    public void selectRoute(String routeId) {
+        settingsPane.selectRoute(routeId);
     }
 
     /**
@@ -624,81 +659,156 @@ public class CommonSettingsDialog extends AbstractButtonDialog
 
         List<CommonSettingsPane.OptionPage> pages = new ArrayList<>();
 
-        CommonSettingsPane.SectionedContent main = sectionedContent(getSettingsPanel(), "main");
-        addMappedPages(pages, "main", main,
-              optionPage("main.application", path("main", "main.application"), main,
-                    section("main.locale", 0), section("main.scale", 1), section("main.userFiles", 2),
-                    section("main.mml", 3), section("main.theme", 4)),
-              optionPage("main.colours", path("main", "main.colours"), main,
-                    section("main.statusColours", 5), section("main.unitColours", 6),
-                section("main.playerColours", 7)),
-              optionPage("main.behavior", path("main", "main.behavior"), main,
-                    section("main.interface", 8), section("main.units", 9), section("main.logging", 10),
-                section("main.privacy", 11)));
+        CommonSettingsPane.SectionedContent main = sectionedContent(getSettingsPanel(),
+                                                                    CommonSettingsPane.SETTINGS_MAIN);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_MAIN, main,
+                       optionPage(CommonSettingsPane.SETTINGS_MAIN + ".application",
+                                  path("main", CommonSettingsPane.SETTINGS_MAIN + ".application"),
+                                  main,
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".locale", 0),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".scale", 1),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".userFiles", 2),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".mml", 3),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".theme", 4)),
+                       optionPage(CommonSettingsPane.SETTINGS_MAIN + ".colours",
+                                  path(CommonSettingsPane.SETTINGS_MAIN, CommonSettingsPane.SETTINGS_MAIN + ".colours"),
+                                  main,
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".statusColours", 5),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".unitColours", 6),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".playerColours", 7)),
+                       optionPage(CommonSettingsPane.SETTINGS_MAIN + ".behavior",
+                                  path("main", CommonSettingsPane.SETTINGS_MAIN + ".behavior"),
+                                  main,
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".interface", 8),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".units", 9),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".logging", 10),
+                                  section(CommonSettingsPane.SETTINGS_MAIN + ".privacy", 11)));
 
-        CommonSettingsPane.SectionedContent audio = sectionedContent(getAudioPanel(), "audio");
-        addMappedPages(pages, "audio", audio,
-              optionPage("audio", path("audio"), audio,
-                    section("audio.volume", 0), section("audio.notifications", 1)));
-        pages.add(optionPage("keyBinds", path("keyBinds"), getKeyBindSections()));
+        CommonSettingsPane.SectionedContent audio = sectionedContent(getAudioPanel(),
+                                                                     CommonSettingsPane.SETTINGS_AUDIO);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_AUDIO, audio,
+                       optionPage(CommonSettingsPane.SETTINGS_AUDIO,
+                                  path(CommonSettingsPane.SETTINGS_AUDIO),
+                                  audio,
+                                  section(CommonSettingsPane.SETTINGS_AUDIO + ".volume", 0),
+                                  section(CommonSettingsPane.SETTINGS_AUDIO + ".notifications", 1)));
+        pages.add(optionPage(CommonSettingsPane.SETTINGS_KEYBINDS,
+                             path(CommonSettingsPane.SETTINGS_KEYBINDS),
+                             getKeyBindSections()));
 
-        CommonSettingsPane.SectionedContent gameBoard = sectionedContent(getGameBoardPanel(), "gameBoard");
-        addMappedPages(pages, "gameBoard", gameBoard,
-              optionPage("gameBoard.general", path("gameBoard", "gameBoard.general"), gameBoard,
-                    section("gameBoard.tileset", 0), section("gameBoard.nags", 1), section("gameBoard.actions", 2),
-                    section("gameBoard.controls", 3), section("gameBoard.pathfinder", 4),
-                section("gameBoard.units", 5)),
-              optionPage("gameBoard.appearance", path("gameBoard", "gameBoard.appearance"), gameBoard,
-                    section("gameBoard.rendering", 6), section("gameBoard.indicators", 7),
-                    section("gameBoard.movement", 8), section("gameBoard.fire", 9)),
-              optionPage("gameBoard.fov", path("gameBoard", "gameBoard.fov"), gameBoard,
-                    section("gameBoard.fovInside", 10), section("gameBoard.fovOutside", 11)));
+        CommonSettingsPane.SectionedContent gameBoard = sectionedContent(getGameBoardPanel(),
+                                                                         CommonSettingsPane.SETTINGS_GAMEBOARD);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_GAMEBOARD, gameBoard,
+                       optionPage(CommonSettingsPane.SETTINGS_GAMEBOARD + ".general",
+                                  path(CommonSettingsPane.SETTINGS_GAMEBOARD,
+                                       CommonSettingsPane.SETTINGS_GAMEBOARD + ".general"),
+                                  gameBoard,
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".tileset", 0),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".nags", 1),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".actions", 2),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".controls", 3),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".pathfinder", 4),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".units", 5)),
+                       optionPage(CommonSettingsPane.SETTINGS_GAMEBOARD + ".appearance",
+                                  path("gameBoard", CommonSettingsPane.SETTINGS_GAMEBOARD + ".appearance"),
+                                  gameBoard,
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".rendering", 6),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".indicators", 7),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".movement", 8),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".fire", 9)),
+                       optionPage(CommonSettingsPane.SETTINGS_GAMEBOARD + ".fov",
+                                  path("gameBoard", CommonSettingsPane.SETTINGS_GAMEBOARD + ".fov"),
+                                  gameBoard,
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".fovInside", 10),
+                                  section(CommonSettingsPane.SETTINGS_GAMEBOARD + ".fovOutside", 11)));
 
-        CommonSettingsPane.SectionedContent unitDisplay = sectionedContent(getUnitDisplayPanel(), "unitDisplay");
-        addMappedPages(pages, "unitDisplay", unitDisplay,
-              optionPage("unitDisplay.tooltips", path("unitDisplay", "unitDisplay.tooltips"), unitDisplay,
-                    section("unitDisplay.tooltip", 0), section("unitDisplay.armor", 1)),
-              optionPage("unitDisplay.interface", path("unitDisplay", "unitDisplay.interface"), unitDisplay,
-                    section("unitDisplay.heat", 2), section("unitDisplay.order", 3),
-                    section("unitDisplay.weapons", 4), section("unitDisplay.fonts", 5)));
+        CommonSettingsPane.SectionedContent unitDisplay = sectionedContent(getUnitDisplayPanel(),
+                                                                           CommonSettingsPane.SETTINGS_UNITDISPLAY);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_UNITDISPLAY, unitDisplay,
+                       optionPage(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".tooltips",
+                                  path(CommonSettingsPane.SETTINGS_UNITDISPLAY,
+                                       CommonSettingsPane.SETTINGS_UNITDISPLAY + ".tooltips"),
+                                  unitDisplay,
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".tooltip", 0),
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".armor", 1)),
+                       optionPage(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".interface",
+                                  path(CommonSettingsPane.SETTINGS_UNITDISPLAY,
+                                       CommonSettingsPane.SETTINGS_UNITDISPLAY + ".interface"),
+                                  unitDisplay,
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".heat", 2),
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".order", 3),
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".weapons", 4),
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".sensors", 5),
+                                  section(CommonSettingsPane.SETTINGS_UNITDISPLAY + ".fonts", 6)));
 
-        CommonSettingsPane.SectionedContent miniMap = sectionedContent(getMiniMapPanel(), "miniMap");
-        addMappedPages(pages, "miniMap", miniMap,
-              optionPage("miniMap", path("miniMap"), miniMap,
-                    section("miniMap.theme", 0), section("miniMap.display", 1)));
+        CommonSettingsPane.SectionedContent miniMap = sectionedContent(getMiniMapPanel(),
+                                                                       CommonSettingsPane.SETTINGS_MINIMAP);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_MINIMAP, miniMap,
+                       optionPage(CommonSettingsPane.SETTINGS_MINIMAP,
+                                  path(CommonSettingsPane.SETTINGS_MINIMAP),
+                                  miniMap,
+                                  section(CommonSettingsPane.SETTINGS_MINIMAP + ".display", 0)));
 
-        CommonSettingsPane.SectionedContent report = sectionedContent(getReportPanel(), "report");
-        addMappedPages(pages, "report", report,
-              optionPage("report", path("report"), report,
-                    section("report.appearance", 0), section("report.content", 1), section("report.filter", 2)));
+        CommonSettingsPane.SectionedContent report = sectionedContent(getReportPanel(),
+                                                                      CommonSettingsPane.SETTINGS_REPORT);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_REPORT, report,
+                       optionPage(CommonSettingsPane.SETTINGS_REPORT,
+                                  path(CommonSettingsPane.SETTINGS_REPORT),
+                                  report,
+                                  section(CommonSettingsPane.SETTINGS_REPORT + ".appearance", 0),
+                                  section(CommonSettingsPane.SETTINGS_REPORT + ".content", 1),
+                                  section(CommonSettingsPane.SETTINGS_REPORT + ".filter", 2)));
 
-        CommonSettingsPane.SectionedContent overlays = sectionedContent(getOverlaysPanel(), "overlays");
-        addMappedPages(pages, "overlays", overlays,
-              optionPage("overlays", path("overlays"), overlays,
-                    section("overlays.overview", 0), section("overlays.planetary", 1),
-                    section("overlays.toasts", 2), section("overlays.trace", 3)));
+        CommonSettingsPane.SectionedContent overlays = sectionedContent(getOverlaysPanel(),
+                                                                        CommonSettingsPane.SETTINGS_OVERLAYS);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_OVERLAYS, overlays,
+                       optionPage(CommonSettingsPane.SETTINGS_OVERLAYS,
+                                  path(CommonSettingsPane.SETTINGS_OVERLAYS),
+                                  overlays,
+                                  section(CommonSettingsPane.SETTINGS_OVERLAYS + ".overview", 0),
+                                  section(CommonSettingsPane.SETTINGS_OVERLAYS + ".planetary", 1),
+                                  section(CommonSettingsPane.SETTINGS_OVERLAYS + ".toasts", 2),
+                                  section(CommonSettingsPane.SETTINGS_OVERLAYS + ".trace", 3)));
         pages.add(optionPage("buttonOrder", path("buttonOrder"), getButtonOrderSections()));
 
-        CommonSettingsPane.SectionedContent autoDisplay = sectionedContent(getPhasePanel(), "autoDisplay");
-        addMappedPages(pages, "autoDisplay", autoDisplay,
-              optionPage("autoDisplay", path("autoDisplay"), autoDisplay,
-                    section("autoDisplay.unit", 0), section("autoDisplay.minimap", 1),
-                    section("autoDisplay.report", 2), section("autoDisplay.players", 3),
-                    section("autoDisplay.force", 4), section("autoDisplay.bots", 5),
-                section("autoDisplay.tabs", 6)));
+        CommonSettingsPane.SectionedContent autoDisplay = sectionedContent(getPhasePanel(),
+                                                                           CommonSettingsPane.SETTINGS_AUTODISPLAY);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_AUTODISPLAY, autoDisplay,
+                       optionPage(CommonSettingsPane.SETTINGS_AUTODISPLAY,
+                                  path(CommonSettingsPane.SETTINGS_AUTODISPLAY),
+                                  autoDisplay,
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".unit", 0),
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".minimap", 1),
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".report", 2),
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".players", 3),
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".force", 4),
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".bots", 5),
+                                  section(CommonSettingsPane.SETTINGS_AUTODISPLAY + ".tabs", 6)));
 
-        CommonSettingsPane.SectionedContent aiDisplay = sectionedContent(aiDisplayPanel(), "aiDisplay");
-        addMappedPages(pages, "aiDisplay", aiDisplay,
-              optionPage("aiDisplay", path("aiDisplay"), aiDisplay,
-                section("aiDisplay.settings", 0)));
-        CommonSettingsPane.SectionedContent advanced = sectionedContent(getAdvancedSettingsPanel(), "advanced");
-          addMappedPages(pages, "advanced", advanced,
-              optionPage("advanced", path("advanced"), List.of(
-                    optionSection("advanced.chat", advanced.groups().get(0), true),
-                    optionSection("advanced.timing", advanced.groups().get(1), true),
-                    optionSection("advanced.safety", advanced.groups().get(2), true))));
-
-        return new CommonSettingsPane(pages);
+        CommonSettingsPane.SectionedContent aiDisplay = sectionedContent(aiDisplayPanel(),
+                                                                         CommonSettingsPane.SETTINGS_AIDISPLAY);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_AIDISPLAY, aiDisplay,
+                       optionPage(CommonSettingsPane.SETTINGS_AIDISPLAY,
+                                  path(CommonSettingsPane.SETTINGS_AIDISPLAY),
+                                  aiDisplay,
+                                  section(CommonSettingsPane.SETTINGS_AIDISPLAY + ".settings", 0)));
+        CommonSettingsPane.SectionedContent advanced = sectionedContent(getAdvancedSettingsPanel(),
+                                                                        CommonSettingsPane.SETTINGS_ADVANCED);
+        addMappedPages(pages, CommonSettingsPane.SETTINGS_ADVANCED, advanced,
+                       optionPage(CommonSettingsPane.SETTINGS_ADVANCED,
+                                  path(CommonSettingsPane.SETTINGS_ADVANCED),
+                                  List.of(
+                                          optionSection(CommonSettingsPane.SETTINGS_ADVANCED + ".chat",
+                                                        advanced.groups().get(0),
+                                                        true),
+                                          optionSection(CommonSettingsPane.SETTINGS_ADVANCED + ".timing",
+                                                        advanced.groups().get(1),
+                                                        true),
+                                          optionSection(CommonSettingsPane.SETTINGS_ADVANCED + ".safety",
+                                                        advanced.groups().get(2),
+                                                        true))));
+        settingsPane = new CommonSettingsPane(pages);
+        return settingsPane;
     }
 
     private List<String> path(String... ids) {
@@ -813,17 +923,20 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         tfSoundMuteChatFileName = new JTextField(5);
         tfSoundMuteMyTurnFileName = new JTextField(5);
         tfSoundMuteOthersFileName = new JTextField(5);
+        tfSoundMutePingFileName = new JTextField(5);
 
         return createAudioSettingsPanel(masterVolumeLabel, masterVolumeSlider,
               soundMuteChat, tfSoundMuteChatFileName,
               soundMuteMyTurn, tfSoundMuteMyTurnFileName,
-              soundMuteOthersTurn, tfSoundMuteOthersFileName);
+              soundMuteOthersTurn, tfSoundMuteOthersFileName,
+              soundMutePing, tfSoundMutePingFileName, soundPrompt);
     }
 
     static CommonSettingsPane.SectionedContent createAudioSettingsPanel(JLabel volumeLabel, JSlider volumeSlider,
         JCheckBox chatMute, JTextField chatSoundFile,
         JCheckBox myTurnMute, JTextField myTurnSoundFile,
-        JCheckBox otherTurnsMute, JTextField otherTurnsSoundFile) {
+          JCheckBox otherTurnsMute, JTextField otherTurnsSoundFile,
+          JCheckBox pingMute, JTextField pingSoundFile, JCheckBox soundPrompt) {
         volumeLabel.setLabelFor(volumeSlider);
         JPanel volumeControl = createMasterVolumeControl(volumeSlider);
         SettingsFormPanel volumeGrid = createAudioControlGrid(
@@ -834,11 +947,14 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             Messages.getString("CommonSettingsDialog.soundMuteMyTurn.chooser.title"));
           JPanel otherTurnsSoundControl = createAudioFileControl(otherTurnsSoundFile, "btnOtherTurnsSoundChooser",
             Messages.getString("CommonSettingsDialog.soundMuteOthersTurn.chooser.title"));
+        JPanel pingSoundControl = createAudioFileControl(pingSoundFile, "btnPingSoundChooser",
+              Messages.getString("CommonSettingsDialog.soundMutePing.chooser.title"));
         SettingsFormPanel notificationGrid = createAudioControlGrid(
             "CommonSettingsAudioNotificationGrid",
               chatMute, chatSoundControl,
               myTurnMute, myTurnSoundControl,
-              otherTurnsMute, otherTurnsSoundControl);
+              otherTurnsMute, otherTurnsSoundControl,
+              pingMute, pingSoundControl, soundPrompt);
         return new CommonSettingsPane.SectionedContent(List.of(volumeGrid, notificationGrid));
     }
 
@@ -1033,10 +1149,17 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             Messages.getString("CommonSettingsDialog.nagForDishonor.tooltip"));
         configureCheckBox(nagForOddSizedBoard,
             Messages.getString("CommonSettingsDialog.nagForOddSizedBoard.tooltip"));
+        configureCheckBox(nagForDoomedDeployment,
+            Messages.getString("CommonSettingsDialog.nagForDoomedDeployment.tooltip"));
+        configureCheckBox(nagForDoomedMove,
+            Messages.getString("CommonSettingsDialog.nagForDoomedMove.tooltip"));
+        configureCheckBox(nagForAutoEject,
+            Messages.getString("CommonSettingsDialog.nagForAutoEject.tooltip"));
         comps.add(List.of(createGameBoardOptionGrid("CommonSettingsGameBoardConfirmationsGrid",
               nagForNoAction, nagForPSR, nagForMASC, nagForSprint,
               nagForCrushingBuildings, nagForMechanicalJumpFallDamage, nagForWiGELanding,
-              nagForNoUnJamRAC, nagForLaunchDoors, nagForOverheat, nagForDishonor, nagForOddSizedBoard)));
+              nagForNoUnJamRAC, nagForLaunchDoors, nagForOverheat, nagForDishonor, nagForOddSizedBoard,
+              nagForDoomedDeployment, nagForDoomedMove, nagForAutoEject)));
 
         addLineSpacer(comps);
 
@@ -1701,6 +1824,13 @@ public class CommonSettingsDialog extends AbstractButtonDialog
 
         addLineSpacer(comps);
 
+        loadSensorPreferenceOrder(sensorPreferenceOrder, GUIP.getSensorPreferenceOrder());
+        defaultSensorPreferenceButton.addActionListener(
+              event -> loadSensorPreferenceOrder(sensorPreferenceOrder, SensorFamily.defaultOrder()));
+        comps.add(List.of(createSensorPreferenceGrid(sensorPreferenceOrder, defaultSensorPreferenceButton)));
+
+        addLineSpacer(comps);
+
         JLabel unitDisplayMekArmorLargeFontSizeLabel = new JLabel(Messages.getString(
             "CommonSettingsDialog.unitDisplayMekArmorLargeFontSize"));
         unitDisplayMekArmorLargeFontSizeSpinner = createIntegerSpinner(
@@ -1797,6 +1927,51 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     static void loadUnitDisplayOrder(DefaultListModel<String> orderModel, List<String> panelOrder) {
         orderModel.clear();
         panelOrder.forEach(orderModel::addElement);
+    }
+
+    /**
+     * Builds the drag-to-reorder list the player ranks the sensor families with. The list shows every family, since a
+     * family the player cannot use on any of their units simply never matches and costs them nothing.
+     */
+    static JPanel createSensorPreferenceGrid(DefaultListModel<SensorFamily> orderModel, JComponent resetControl) {
+        JList<SensorFamily> orderList = new JList<>(orderModel);
+        orderList.setName("sensorPreferenceOrder");
+        orderList.setToolTipText(Messages.getString("CommonSettingsDialog.sensorPreference.tooltip"));
+        orderList.setCellRenderer(new SensorFamilyRenderer());
+        JPanel reorderPanel = createReorderListPanel(orderList, SENSOR_PREFERENCE_COLUMNS);
+
+        int gap = UIUtil.scaleForGUI(12);
+        JPanel content = new JPanel(new BorderLayout(0, gap));
+        content.setName("pnlCommonSettingsSensorPreference");
+        content.setOpaque(false);
+        content.add(reorderPanel, BorderLayout.CENTER);
+        content.add(resetControl, BorderLayout.SOUTH);
+        return content;
+    }
+
+    static SettingsButton createSensorPreferenceResetButton() {
+        return new SettingsButton("defaultSensorPreference", SETTINGS_TEXT,
+              "CommonSettingsDialog.sensorPreference.buttonDefault");
+    }
+
+    static void loadSensorPreferenceOrder(DefaultListModel<SensorFamily> orderModel,
+          List<SensorFamily> familyOrder) {
+        orderModel.clear();
+        familyOrder.forEach(orderModel::addElement);
+    }
+
+    /** Draws a sensor family in the reorder list using its localized name rather than its enum constant name. */
+    private static class SensorFamilyRenderer extends DefaultListCellRenderer {
+
+        @Override
+        public Component getListCellRendererComponent(JList<?> list, Object value, int index, boolean isSelected,
+              boolean cellHasFocus) {
+            super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+            if (value instanceof SensorFamily sensorFamily) {
+                setText(sensorFamily.getDisplayName());
+            }
+            return this;
+        }
     }
 
     private static List<String> savedUnitDisplayOrder() {
@@ -2219,54 +2394,34 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         editor.getTextField().setHorizontalAlignment(SwingConstants.RIGHT);
     }
 
+    private static void selectGifSaveDirectory(JTextField textField, JFrame frame) {
+        fileChoose(textField, frame, Messages.getString("CommonSettingsDialog.gifSaveDirectory.chooser.title"), true);
+    }
+
     private static void selectTraceOverlayImageFile(JTextField textField, JFrame frame) {
           fileChoose(textField, frame,
               Messages.getString("CommonSettingsDialog.TraceOverlayImageFile.chooser.title"), false);
         GUIP.setTraceOverlayImageFile(textField.getText());
     }
 
-    private BufferedImage boardImage;
-    private JLabel boardImageLabel;
-
     private JPanel getMiniMapPanel() {
         List<List<Component>> comps = new ArrayList<>();
-        minimapTheme = new MMComboBox<>("minimapTheme", new FileNameComboBoxModel(GUIP.getMinimapThemes()));
-        minimapTheme.setSelectedItem(CLIENT_PREFERENCES.getMinimapTheme().getName());
-
-        MapSettings mapSettings = MapSettings.getInstance();
-        var board = BoardUtilities.generateRandom(mapSettings);
-
-        boardImage = MinimapPanel.getMinimapImageMaxZoom(board, CLIENT_PREFERENCES.getMinimapTheme());
-
-        boardImageLabel = new JLabel(new ImageIcon(boardImage));
-        boardImageLabel.setPreferredSize(new Dimension(250, 250));
-        boardImageLabel.setHorizontalAlignment(SwingConstants.CENTER);
-
-        minimapTheme.addActionListener(e -> {
-            String theme = minimapTheme.getSelectedItem();
-            if (theme != null) {
-                var newTheme = new MegaMekFile(Configuration.minimapThemesDir(), theme).getFile();
-                SwingUtilities.invokeLater(() -> {
-                    boardImage = MinimapPanel.getMinimapImageMaxZoom(board, newTheme);
-                    boardImageLabel.setIcon(new ImageIcon(boardImage));
-                    boardImageLabel.revalidate();
-                    boardImageLabel.repaint();
-                });
-            }
-        });
-        comps.add(List.of(createMiniMapThemeGrid(minimapTheme, boardImageLabel)));
-
-        addLineSpacer(comps);
-
         configureCheckBox(mmSymbol, null);
               configureCheckBox(gameSummaryMM, Messages.getString("CommonSettingsDialog.gameSummaryMM.tooltip",
                 Configuration.gameSummaryImagesMMDir()));
         JLabel gifGameSummaryRecordingLabel =
               new JLabel(Messages.getString("CommonSettingsDialog.gifGameSummaryRecording.name"));
-        String gifRecordingTooltip = Messages.getString("CommonSettingsDialog.gifGameSummaryRecording.tooltip",
-              Configuration.gameSummaryImagesMMDir());
+        String gifRecordingTooltip = Messages.getString("CommonSettingsDialog.gifGameSummaryRecording.tooltip");
         gifGameSummaryRecordingLabel.setToolTipText(gifRecordingTooltip);
         gifGameSummaryRecording.setToolTipText(gifRecordingTooltip);
+        JLabel gifSaveDirectoryLabel = new JLabel(Messages.getString("CommonSettingsDialog.gifSaveDirectory.name"));
+        String gifSaveDirectoryTooltip = Messages.getString("CommonSettingsDialog.gifSaveDirectory.tooltip");
+        gifSaveDirectoryLabel.setToolTipText(gifSaveDirectoryTooltip);
+        gifSaveDirectory.setToolTipText(gifSaveDirectoryTooltip);
+        JButton gifSaveDirectoryChooser = applicationIconButton("btnGifSaveDirectoryChooser", 0xE2C8,
+              Messages.getString("CommonSettingsDialog.gifSaveDirectory.chooser.title"));
+        gifSaveDirectoryChooser.addActionListener(event -> selectGifSaveDirectory(gifSaveDirectory, getFrame()));
+        JPanel gifSaveDirectoryControl = applicationPathControl(gifSaveDirectory, gifSaveDirectoryChooser);
         configureCheckBox(drawFacingArrowsOnMiniMap, null);
         configureCheckBox(drawSensorRangeOnMiniMap, null);
         configureCheckBox(paintBordersOnMiniMap, null);
@@ -2287,6 +2442,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         comps.add(List.of(createMiniMapDisplayGrid(
               mmSymbol, gameSummaryMM,
               gifGameSummaryRecordingLabel, gifGameSummaryRecording,
+              gifSaveDirectoryLabel, gifSaveDirectoryControl,
               drawFacingArrowsOnMiniMap, drawSensorRangeOnMiniMap,
               paintBordersOnMiniMap, showUnitDisplayNamesOnMinimap,
               movePathPersistenceOnMiniMapLabel, movePathPersistenceOnMiniMap)));
@@ -2294,25 +2450,21 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         return createSettingsPanel(comps);
     }
 
-    static SettingsFormPanel createMiniMapThemeGrid(JComponent themeSelector, JComponent preview) {
-        SettingsFormPanel grid = new SettingsFormPanel("CommonSettingsMiniMapThemeGrid",
-              SettingsFormPanel.DEFAULT_LABEL_WIDTH, 0);
-        grid.addEqualWidthComponentGrid(2, themeSelector, preview);
-        return grid;
-    }
-
     static SettingsFormPanel createMiniMapDisplayGrid(
         JCheckBox symbols, JCheckBox summaryImage,
         JLabel recordingLabel, JComponent recordingControl,
+        JLabel saveDirectoryLabel, JComponent saveDirectoryControl,
         JCheckBox facingArrows, JCheckBox sensorRange,
         JCheckBox borders, JCheckBox unitNames,
         JLabel persistenceLabel, JComponent persistenceControl) {
         SettingsFormPanel grid = new SettingsFormPanel("CommonSettingsMiniMapDisplayGrid",
               SettingsFormPanel.DEFAULT_LABEL_WIDTH, 0);
         recordingLabel.setLabelFor(recordingControl);
+        saveDirectoryLabel.setLabelFor(saveDirectoryControl);
         persistenceLabel.setLabelFor(persistenceControl);
         grid.addEqualWidthComponentGrid(2, symbols, summaryImage);
         grid.addEqualWidthComponentGrid(2, recordingLabel, recordingControl);
+        grid.addEqualWidthComponentGrid(2, saveDirectoryLabel, saveDirectoryControl);
         grid.addEqualWidthComponentGrid(2, facingArrows, sensorRange);
         grid.addEqualWidthComponentGrid(2, borders, unitNames);
         grid.addEqualWidthComponentGrid(2, persistenceLabel, persistenceControl);
@@ -2387,6 +2539,11 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         row.add(createGuiScaleControl());
         comps.add(row);
 
+        configureCheckBox(expandOptionSections,
+              Messages.getString("CommonSettingsDialog.expandOptionSections.tooltip"));
+        expandOptionSections.setSelected(GUIP.getExpandOptionSections());
+        comps.add(List.of(expandOptionSections));
+
         addLineSpacer(comps);
 
         JLabel userDirLabel = new JLabel(Messages.getString("CommonSettingsDialog.userDir"));
@@ -2396,6 +2553,13 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         String userFilesChooserTitle = Messages.getString("CommonSettingsDialog.userDir.chooser.title");
         JButton userFilesChooser = applicationIconButton("btnUserDirChooser", 0xE2C8, userFilesChooserTitle);
         userFilesChooser.addActionListener(e -> fileChooseUserDir(userDir, getFrame()));
+        if (CLIENT_PREFERENCES.isUserDirOverridden()) {
+            String overridden = Messages.getString("CommonSettingsDialog.userDir.launcherOverride");
+            userDir.setEnabled(false);
+            userDir.setToolTipText(overridden);
+            userFilesChooser.setEnabled(false);
+            userFilesChooser.setToolTipText(overridden);
+        }
         JButton userFilesHelp = createUserFilesHelpButton();
         row = new ArrayList<>();
         row.add(userDirLabel);
@@ -2547,9 +2711,10 @@ public class CommonSettingsDialog extends AbstractButtonDialog
 
         showIPAddressesInChat.addItemListener(this);
         configureCheckBox(spritesOnly, Messages.getString("CommonSettingsDialog.spritesOnly.tooltip"));
+        configureCheckBox(showUnitFluffText, Messages.getString("CommonSettingsDialog.showUnitFluffText.tooltip"));
         row = new ArrayList<>();
         row.add(createBehaviorOptionsGrid("CommonSettingsPrivacyRenderingGrid",
-              showIPAddressesInChat, spritesOnly));
+              showIPAddressesInChat, spritesOnly, showUnitFluffText));
         comps.add(row);
         return createSettingsPanel(comps);
     }
@@ -2600,6 +2765,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
     public void setVisible(boolean visible) {
         // Initialize the dialog when it's being shown
         if (visible) {
+            expandOptionSections.setSelected(GUIP.getExpandOptionSections());
             guiScale.setValue((int) (GUIP.getGUIScale() * 10));
             autoEndFiring.setSelected(GUIP.getAutoEndFiring());
             autoDeclareSearchlight.setSelected(GUIP.getAutoDeclareSearchlight());
@@ -2616,6 +2782,9 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             nagForLaunchDoors.setSelected(GUIP.getNagForLaunchDoors());
             nagForSprint.setSelected(GUIP.getNagForSprint());
             nagForOddSizedBoard.setSelected(GUIP.getNagForOddSizedBoard());
+            nagForDoomedDeployment.setSelected(GUIP.getNagForDoomed());
+            nagForDoomedMove.setSelected(GUIP.getNagForDoomedMove());
+            nagForAutoEject.setSelected(GUIP.getNagForAutoEject());
             animateMove.setSelected(GUIP.getShowMoveStep());
             showWrecks.setSelected(GUIP.getShowWrecks());
             tooltipDelay.setValue(Math.max(0, GUIP.getTooltipDelay()));
@@ -2645,10 +2814,13 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             masterVolumeSlider.setValue(GUIP.getMasterVolume());
             soundMuteChat.setSelected(GUIP.getSoundMuteChat());
             soundMuteMyTurn.setSelected(GUIP.getSoundMuteMyTurn());
+            soundPrompt.setSelected(GUIP.getSoundPromptSuppress());
             soundMuteOthersTurn.setSelected(GUIP.getSoundMuteOthersTurn());
             tfSoundMuteChatFileName.setText(GUIP.getSoundBingFilenameChat());
             tfSoundMuteMyTurnFileName.setText(GUIP.getSoundBingFilenameMyTurn());
             tfSoundMuteOthersFileName.setText(GUIP.getSoundBingFilenameOthersTurn());
+            soundMutePing.setSelected(GUIP.getSoundMutePing());
+            tfSoundMutePingFileName.setText(GUIP.getSoundBingFilenamePing());
 
             maxPathfinderTime.setValue(Math.max(1, CLIENT_PREFERENCES.getMaxPathfinderTime()));
 
@@ -2667,12 +2839,14 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             reportFilterKeywordsTextArea.setText(CLIENT_PREFERENCES.getReportFilterKeywords());
             showIPAddressesInChat.setSelected(CLIENT_PREFERENCES.getShowIPAddressesInChat());
             spritesOnly.setSelected(CLIENT_PREFERENCES.getSpritesOnly());
+            showUnitFluffText.setSelected(CLIENT_PREFERENCES.getShowUnitFluffText());
 
             defaultAutoEjectDisabled.setSelected(CLIENT_PREFERENCES.defaultAutoEjectDisabled());
             useAverageSkills.setSelected(CLIENT_PREFERENCES.useAverageSkills());
             generateNames.setSelected(CLIENT_PREFERENCES.generateNames());
             showUnitId.setSelected(CLIENT_PREFERENCES.getShowUnitId());
             showAutoResolvePanel.setSelected(CLIENT_PREFERENCES.getShowAutoResolvePanel());
+            pauseBotGamesAtStart.setSelected(GUIP.getBotCommandsPauseAtStart());
             //            favoritePrincessBehaviorSetting.setSelectedItem(CLIENT_PREFERENCES.getFavoritePrincessBehaviorSetting());
 
             int index = 0;
@@ -2720,11 +2894,10 @@ public class CommonSettingsDialog extends AbstractButtonDialog
                 }
             }
 
-            minimapTheme.setSelectedItem(CLIENT_PREFERENCES.getMinimapTheme().getName());
-
             gameSummaryBV.setSelected(GUIP.getGameSummaryBoardView());
             gameSummaryMM.setSelected(GUIP.getGameSummaryMinimap());
             gifGameSummaryRecording.setSelectedIndex(GUIP.getGifGameSummaryRecording().ordinal());
+            gifSaveDirectory.setText(GUIP.getGifGameSummarySaveDirectory());
             skinFiles.removeAllItems();
             ArrayList<String> xmlFiles = new ArrayList<>(filteredFiles(Configuration.skinsDir(), ".xml"));
 
@@ -2913,6 +3086,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         bombsDisplayDrifts.setSelected(GUIP.getShowBombDrifts());
 
         loadUnitDisplayOrder(unitDisplayNonTabbed, savedUnitDisplayOrder());
+        loadSensorPreferenceOrder(sensorPreferenceOrder, GUIP.getSensorPreferenceOrder());
 
         unitDisplayAutoDisplayReportCombo.setSelectedItem(GUIP.getUnitDisplayAutoDisplayReportPhase());
         unitDisplayAutoDisplayNonReportCombo.setSelectedItem(GUIP.getUnitDisplayAutoDisplayNonReportPhase());
@@ -3032,6 +3206,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         GUIP.setAutoEndFiring(autoEndFiring.isSelected());
         GUIP.setAutoDeclareSearchlight(autoDeclareSearchlight.isSelected());
         GUIP.setDefaultWeaponSortOrder(Objects.requireNonNull(comboDefaultWeaponSortOrder.getSelectedItem()));
+        GUIP.setSensorPreferenceOrder(Collections.list(sensorPreferenceOrder.elements()));
         GUIP.setNagForMASC(nagForMASC.isSelected());
         GUIP.setNagForPSR(nagForPSR.isSelected());
         GUIP.setNagForWiGELanding(nagForWiGELanding.isSelected());
@@ -3044,6 +3219,9 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         GUIP.setNagForLaunchDoors(nagForLaunchDoors.isSelected());
         GUIP.setNagForSprint(nagForSprint.isSelected());
         GUIP.setNagForOddSizedBoard(nagForOddSizedBoard.isSelected());
+        GUIP.setNagForDoomed(nagForDoomedDeployment.isSelected());
+        GUIP.setNagForDoomedMove(nagForDoomedMove.isSelected());
+        GUIP.setNagForAutoEject(nagForAutoEject.isSelected());
         GUIP.setShowMoveStep(animateMove.isSelected());
         GUIP.setShowWrecks(showWrecks.isSelected());
         GUIP.setShowWpsInTT(showWpsInTT.isSelected());
@@ -3126,6 +3304,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         GUIP.setTooltipDistSuppression((int) tooltipDistSuppression.getValue());
 
         GUIP.setValue(GUIPreferences.GUI_SCALE, (float) (guiScale.getValue()) / 10);
+        GUIP.setExpandOptionSections(expandOptionSections.isSelected());
 
         Object unitSelected = unitStartChar.getSelectedItem();
         if (unitSelected instanceof String unitStart) {
@@ -3140,11 +3319,14 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         GUIP.setMasterVolume(masterVolumeSlider.getValue());
         GUIP.setSoundMuteChat(soundMuteChat.isSelected());
         GUIP.setSoundMuteMyTurn(soundMuteMyTurn.isSelected());
+        GUIP.setSoundPromptSuppress(soundPrompt.isSelected());
         GUIP.setSoundMuteOthersTurn(soundMuteOthersTurn.isSelected());
 
         GUIP.setSoundBingFilenameChat(tfSoundMuteChatFileName.getText());
         GUIP.setSoundBingFilenameMyTurn(tfSoundMuteMyTurnFileName.getText());
         GUIP.setSoundBingFilenameOthersTurn(tfSoundMuteOthersFileName.getText());
+        GUIP.setSoundMutePing(soundMutePing.isSelected());
+        GUIP.setSoundBingFilenamePing(tfSoundMutePingFileName.getText());
 
         CLIENT_PREFERENCES.setMaxPathfinderTime((int) maxPathfinderTime.getValue());
 
@@ -3162,12 +3344,14 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         CLIENT_PREFERENCES.setReportFilterKeywords(reportFilterKeywordsTextArea.getText());
         CLIENT_PREFERENCES.setShowIPAddressesInChat(showIPAddressesInChat.isSelected());
         CLIENT_PREFERENCES.setSpritesOnly(spritesOnly.isSelected());
+        CLIENT_PREFERENCES.setShowUnitFluffText(showUnitFluffText.isSelected());
         CLIENT_PREFERENCES.setEnableExperimentalBotFeatures(enableExperimentalBotFeatures.isSelected());
         CLIENT_PREFERENCES.setDefaultAutoEjectDisabled(defaultAutoEjectDisabled.isSelected());
         CLIENT_PREFERENCES.setUseAverageSkills(useAverageSkills.isSelected());
         CLIENT_PREFERENCES.setGenerateNames(generateNames.isSelected());
         CLIENT_PREFERENCES.setShowUnitId(showUnitId.isSelected());
         CLIENT_PREFERENCES.setShowAutoResolvePanel(showAutoResolvePanel.isSelected());
+        GUIP.setBotCommandsPauseAtStart(pauseBotGamesAtStart.isSelected());
         CLIENT_PREFERENCES.setFavoritePrincessBehaviorSetting(
             (String) favoritePrincessBehaviorSetting.getSelectedItem());
         saveAdvancedSettingsControls();
@@ -3195,6 +3379,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         GUIP.setGifGameSummaryRecording(isValidRecordingIndex
               ? recordingModes[selectedRecordingIndex]
               : GifRecordingMode.ASK);
+        GUIP.setGifGameSummarySaveDirectory(gifSaveDirectory.getText().trim());
         GUIP.setShowUnitDisplayNamesOnMinimap(showUnitDisplayNamesOnMinimap.isSelected());
         UITheme newUITheme = (UITheme) uiThemes.getSelectedItem();
         String oldUITheme = GUIP.getUITheme();
@@ -3225,8 +3410,6 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             }
             CLIENT_PREFERENCES.setMapTileset(tileSetFileName);
         }
-
-        CLIENT_PREFERENCES.setMinimapTheme(minimapTheme.getSelectedItem());
 
         ToolTipManager.sharedInstance().setInitialDelay(GUIP.getTooltipDelay());
         if (GUIP.getTooltipDismissDelay() > 0) {
@@ -3774,6 +3957,12 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             "CommonSettingsDialog.favoritePrincessBehaviorSettingTooltip"));
           comps.add(List.of(createAiDisplayGrid(showAutoResolvePanel, enableExperimentalBotFeatures,
               favoriteBehaviorLabel, favoritePrincessBehaviorSetting)));
+        configureCheckBox(pauseBotGamesAtStart,
+            Messages.getString("CommonSettingsDialog.pauseBotGamesAtStart.tooltip"));
+        SettingsFormPanel botOrdersGrid = new SettingsFormPanel("CommonSettingsBotOrdersGrid",
+              SettingsFormPanel.DEFAULT_LABEL_WIDTH, 0);
+        botOrdersGrid.addCheckBox(pauseBotGamesAtStart);
+        comps.add(List.of(botOrdersGrid));
 
         return createSettingsPanel(comps);
     }
@@ -4316,7 +4505,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
             return Optional.of(megaMekDocument);
         }
 
-        File mekHqDocument = new File(docsDirectory, "Customization/MekHQ/UserDirHelp.html");
+        File mekHqDocument = new File(docsDirectory, "mekhq/customization/UserDirHelp.html");
         return mekHqDocument.isFile() ? Optional.of(mekHqDocument) : Optional.empty();
     }
 
@@ -4444,6 +4633,11 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         advancedSaveLobbyOnStart = advancedCheckBox("AdvancedOptions.SaveLobbyOnStart");
         comps.add(List.of(createAdvancedSafetyGrid(
               advancedShowDrawTime, advancedSkipSavePrompt, advancedSaveLobbyOnStart)));
+        advancedLobbyBackupsToKeep = createBoundedIntegerSpinner(
+              GUIP.getLobbyBackupsToKeep(), 0, MAX_LOBBY_BACKUPS_TO_KEEP, 1);
+        JLabel lobbyBackupsToKeepLabel = advancedFieldLabel(
+              "AdvancedOptions.LobbyBackupsToKeep", advancedLobbyBackupsToKeep);
+        comps.add(List.of(createAdvancedLobbyBackupGrid(lobbyBackupsToKeepLabel, advancedLobbyBackupsToKeep)));
 
         loadAdvancedSettingsControls();
         return createSettingsPanel(comps);
@@ -4477,6 +4671,14 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         SettingsFormPanel grid = new SettingsFormPanel(
               "CommonSettingsAdvancedSafetyGrid", SettingsFormPanel.DEFAULT_LABEL_WIDTH, 0);
         grid.addEqualWidthComponentGrid(2, drawTime, skipSavePrompt, saveLobby);
+        return grid;
+    }
+
+    static SettingsFormPanel createAdvancedLobbyBackupGrid(JLabel backupsToKeepLabel, JComponent backupsToKeep) {
+        SettingsFormPanel grid = new SettingsFormPanel(
+              "CommonSettingsAdvancedLobbyBackupGrid", SettingsFormPanel.DEFAULT_LABEL_WIDTH, 0);
+        backupsToKeepLabel.setLabelFor(backupsToKeep);
+        grid.addEqualWidthComponentGrid(2, backupsToKeepLabel, backupsToKeep);
         return grid;
     }
 
@@ -4515,6 +4717,7 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         advancedShowDrawTime.setSelected(GUIP.getShowFPS());
         advancedSkipSavePrompt.setSelected(GUIP.getNoSaveNag());
         advancedSaveLobbyOnStart.setSelected(GUIP.getSaveLobbyOnStart());
+        advancedLobbyBackupsToKeep.setValue(Math.clamp(GUIP.getLobbyBackupsToKeep(), 0, MAX_LOBBY_BACKUPS_TO_KEEP));
     }
 
     private void saveAdvancedSettingsControls() {
@@ -4534,6 +4737,8 @@ public class CommonSettingsDialog extends AbstractButtonDialog
         GUIP.setValue(GUIPreferences.ADVANCED_NO_SAVE_NAG, advancedSkipSavePrompt.isSelected());
         GUIP.setValue(GUIPreferences.ADVANCED_SAVE_LOBBY_ON_START,
             advancedSaveLobbyOnStart.isSelected());
+        GUIP.setValue(GUIPreferences.ADVANCED_LOBBY_BACKUPS_TO_KEEP,
+            (int) advancedLobbyBackupsToKeep.getValue());
     }
 
     @Override

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2022-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2022-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -47,6 +47,7 @@ import java.util.Set;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.event.ListSelectionListener;
 
+import jakarta.annotation.Nullable;
 import megamek.client.Client;
 import megamek.client.event.BoardViewEvent;
 import megamek.client.ui.Messages;
@@ -60,7 +61,6 @@ import megamek.client.ui.util.MegaMekController;
 import megamek.client.ui.widget.MegaMekButton;
 import megamek.client.ui.widget.MekPanelTabStrip;
 import megamek.common.actions.GhostTargetAction;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Coords;
 import megamek.common.enums.GamePhase;
 import megamek.common.equipment.MiscMounted;
@@ -253,14 +253,14 @@ public class PrephaseDisplay extends StatusBarPhaseDisplay implements ListSelect
 
             // If the selected entity is not on the board, use the next one.
             // ASSUMPTION: there will always be *at least one* entity on map.
-            if (null == currentEntity().getPosition()) {
+            if (currentEntity().getPosition() == null) {
 
                 // Walk through the list of entities for this player.
                 for (int nextId = client.getNextEntityNum(en); nextId != en; nextId = client.getNextEntityNum(nextId)) {
 
                     Entity nextEntity = client.getEntity(nextId);
 
-                    if (nextEntity != null && null != nextEntity.getPosition()) {
+                    if (nextEntity != null && nextEntity.getPosition() != null) {
                         cen = nextId;
                         break;
                     }
@@ -268,7 +268,7 @@ public class PrephaseDisplay extends StatusBarPhaseDisplay implements ListSelect
                 } // Check the player's next entity.
 
                 // We were *supposed* to have found an on-board entity.
-                if (null == currentEntity().getPosition()) {
+                if (currentEntity().getPosition() == null) {
                     logger.error("Could not find an on-board entity: {}", en);
                     return;
                 }
@@ -358,6 +358,8 @@ public class PrephaseDisplay extends StatusBarPhaseDisplay implements ListSelect
             endMyTurn();
             return;
         }
+        // only ring once it is clear the turn needs the player; an auto-completed turn above stays silent
+        clientgui.bingMyTurn();
 
         if (GUIP.getAutoSelectNextUnit()) {
             selectEntity(firstEntity);
@@ -509,7 +511,7 @@ public class PrephaseDisplay extends StatusBarPhaseDisplay implements ListSelect
                           "PrephaseDisplay.its_others_turn",
                           phase.toString(), e.getPlayer().getName()));
                 }
-
+                clientgui.bingOthersTurn();
             }
         }
     }
@@ -778,9 +780,9 @@ public class PrephaseDisplay extends StatusBarPhaseDisplay implements ListSelect
     /**
      * Returns the ghost target the player wants to assign at the clicked hex. When several units are stacked in
      * the hex, a selection dialog is shown so a specific unit can be picked (for example a Demolisher sitting
-     * underneath a tank); otherwise the single deployed unit is returned. The current entity is never offered as
-     * a target. Eligibility checks (infantry immunity, range, available equipment) are left to
-     * {@link #assignGhostTarget(Entity)} so the player still receives the matching feedback.
+     * underneath a tank); otherwise the single deployed unit is returned. The current entity is offered too, since
+     * a unit may ghost target itself (TO:AR p.100). Eligibility checks (infantry immunity, range, available
+     * equipment) are left to {@link #assignGhostTarget(Entity)} so the player still receives the matching feedback.
      *
      * @param coords  the clicked hex
      * @param boardId the board the hex belongs to
@@ -789,9 +791,8 @@ public class PrephaseDisplay extends StatusBarPhaseDisplay implements ListSelect
      *       selection dialog
      */
     private @Nullable Entity chooseGhostTarget(Coords coords, int boardId) {
-        Entity source = currentEntity();
         List<Entity> candidates = new ArrayList<>(game().getEntitiesVector(coords, boardId));
-        candidates.removeIf(entity -> (entity == null) || !entity.isDeployed() || entity.equals(source));
+        candidates.removeIf(entity -> (entity == null) || !entity.isDeployed());
 
         if (candidates.isEmpty()) {
             return null;

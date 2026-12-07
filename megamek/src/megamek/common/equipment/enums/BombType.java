@@ -1,7 +1,7 @@
 /*
 
  * Copyright (C) 2000-2005 Ben Mazur (bmazur@sev.org)
- * Copyright (C) 2008-2025 The MegaMek Team. All Rights Reserved.
+ * Copyright (C) 2008-2026 The MegaMek Team. All Rights Reserved.
  *
  * This file is part of MegaMek.
  *
@@ -42,8 +42,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import megamek.common.SourceBookCode;
 import megamek.common.SimpleTechLevel;
+import megamek.common.SourceBookCode;
 import megamek.common.TechConstants;
 import megamek.common.enums.AvailabilityValue;
 import megamek.common.enums.Faction;
@@ -51,7 +51,6 @@ import megamek.common.enums.TechBase;
 import megamek.common.enums.TechRating;
 import megamek.common.equipment.AmmoType;
 import megamek.common.equipment.EquipmentType;
-import megamek.common.equipment.WeaponType;
 import megamek.common.options.GameOptions;
 import megamek.common.options.OptionsConstants;
 
@@ -76,7 +75,8 @@ public class BombType extends AmmoType {
         ALAMO(14, "Alamo Missile", "AlamoMissile Ammo", "AlamoMissile", true, 10, false, false, false),
         FAE_SMALL(15, "Fuel-Air Bomb (small)", "FABombSmall Ammo", null, true, 1, false, true, false),
         FAE_LARGE(16, "Fuel-Air Bomb (large)", "FABombLarge Ammo", null, true, 2, false, true, false),
-        RLP(17, "Prototype Rocket", "RL-P 10 Ammo (Bomb)", "BombRLP", true, 1, false, false, false);
+        RLP(17, "Prototype Rocket", "RL-P 10 Ammo (Bomb)", "BombRLP", true, 1, false, false, false),
+        RECON_CAMERA(18, "Recon Camera Pod", "ReconCameraPod", "BombReconCamera", true, 1, false, false, false);
 
         private static final Map<Integer, BombTypeEnum> INDEX_LOOKUP = new HashMap<>();
         private static final Map<String, BombTypeEnum> INTERNAL_NAME_LOOKUP = new HashMap<>();
@@ -267,6 +267,7 @@ public class BombType extends AmmoType {
         EquipmentType.addType(BombType.createRocketBomb());
         EquipmentType.addType(BombType.createPrototypeRocketBomb());
         EquipmentType.addType(BombType.createTAGBomb());
+        EquipmentType.addType(BombType.createReconCameraPod());
         //        EquipmentType.addType(BombType.createCLTAGBomb());
         EquipmentType.addType(BombType.createAAAMissileBomb());
         //        EquipmentType.addType(BombType.createCLAAAMissileBomb());
@@ -319,6 +320,7 @@ public class BombType extends AmmoType {
             case FAE_SMALL -> createSmallFuelAirBomb();
             case FAE_LARGE -> createLargeFuelAirBomb();
             case RLP -> createPrototypeRocketBomb();
+            case RECON_CAMERA -> createReconCameraPod();
             default -> null;
         };
     }
@@ -343,8 +345,6 @@ public class BombType extends AmmoType {
         bomb.cost = 9000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 169);
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.F, AvailabilityValue.E)
               .setISAdvancement(3069, 3072, DATE_NONE, DATE_NONE, DATE_NONE)
@@ -376,8 +376,6 @@ public class BombType extends AmmoType {
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 170);
         // Tech Progression tweaked to combine IntOps with TRO Prototypes/3145 NTNU RS
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.D)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.F, AvailabilityValue.E)
               .setISAdvancement(3071, 3072, DATE_NONE, DATE_NONE, DATE_NONE)
@@ -406,8 +404,6 @@ public class BombType extends AmmoType {
         bomb.cost = 20000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 170);
         bomb.techAdvancement.setTechBase(TechBase.IS)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.E, AvailabilityValue.E)
               .setISAdvancement(3067, 3073, DATE_NONE, DATE_NONE, DATE_NONE)
@@ -441,8 +437,6 @@ public class BombType extends AmmoType {
         bomb.cost = 3000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 171);
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.E, AvailabilityValue.F, AvailabilityValue.E, AvailabilityValue.E)
               .setISAdvancement(2595, 2600, DATE_NONE, 2835, 3047)
@@ -476,8 +470,6 @@ public class BombType extends AmmoType {
         bomb.cost = 2000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 171);
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.E, AvailabilityValue.F, AvailabilityValue.E, AvailabilityValue.E)
               .setISAdvancement(2622, 2623, DATE_NONE, 2850, 3046)
@@ -507,7 +499,7 @@ public class BombType extends AmmoType {
         bomb.bv = 13;
         bomb.cost = 8000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TW, 246);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.B)
               .setAvailability(AvailabilityValue.D, AvailabilityValue.D, AvailabilityValue.D, AvailabilityValue.D)
               .setISAdvancement(DATE_PS, DATE_PS, DATE_PS, DATE_NONE, DATE_NONE)
@@ -535,7 +527,7 @@ public class BombType extends AmmoType {
         bomb.cost = 18000;
         bomb.tonnage = .5;
         bomb.rulesRefs = rulesRefs(SourceBookCode.IO_AE, 159);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C)
               .setISAdvancement(DATE_PS, DATE_PS, DATE_PS, DATE_NONE, DATE_NONE)
@@ -558,12 +550,12 @@ public class BombType extends AmmoType {
         bomb.bombType = BombTypeEnum.FAE_LARGE;
         bomb.blastRadius = 3;
         bomb.flags = bomb.flags.or(AmmoType.F_GROUND_BOMB);
-        bomb.shots = 2;
+        bomb.shots = 1;
         bomb.bv = 63;
         bomb.cost = 35000;
         bomb.tonnage = 1.0;
         bomb.rulesRefs = rulesRefs(SourceBookCode.IO_AE, 159);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.E, AvailabilityValue.F, AvailabilityValue.E, AvailabilityValue.E)
               .setISAdvancement(DATE_PS, DATE_PS, DATE_PS, DATE_NONE, DATE_NONE)
@@ -589,7 +581,7 @@ public class BombType extends AmmoType {
         bomb.bv = 12;
         bomb.cost = 5000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TW, 246);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.B)
               .setAvailability(AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C)
               .setISAdvancement(DATE_PS, DATE_PS, DATE_PS, DATE_NONE, DATE_NONE)
@@ -615,7 +607,7 @@ public class BombType extends AmmoType {
         bomb.bv = 16;
         bomb.cost = 6000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 171);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.D, AvailabilityValue.D, AvailabilityValue.D, AvailabilityValue.C)
               .setISAdvancement(DATE_PS, DATE_PS, DATE_PS, DATE_NONE, DATE_NONE)
@@ -647,8 +639,6 @@ public class BombType extends AmmoType {
         // Tech Progression adjusted to match future errata. While called Laser-Guided this is aligned
         // with TAG for progression once TAG is common.
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.E, AvailabilityValue.F, AvailabilityValue.E, AvailabilityValue.D)
               .setISAdvancement(DATE_ES, DATE_ES, 2645, 2835, 3035)
@@ -677,13 +667,13 @@ public class BombType extends AmmoType {
         bomb.bv = 17;
         bomb.cost = 6000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 171);
-        bomb.techAdvancement.setTechBase(TechBase.IS)
-              .setIntroLevel(false)
-              .setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.X, AvailabilityValue.F, AvailabilityValue.D)
               .setISAdvancement(3069, 3072, DATE_NONE, DATE_NONE, DATE_NONE)
               .setISApproximate(true, false, false, false, false)
+              .setClanAdvancement(DATE_NONE, 3074, DATE_NONE, DATE_NONE, DATE_NONE)
+              .setClanApproximate(false, false, false, false, false)
               .setPrototypeFactions(Faction.FW)
               .setProductionFactions(Faction.FW);
 
@@ -731,8 +721,6 @@ public class BombType extends AmmoType {
         bomb.cost = 15000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.IO_AE, 67);
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.B)
               .setAvailability(AvailabilityValue.D, AvailabilityValue.F, AvailabilityValue.X, AvailabilityValue.X)
               .setISAdvancement(DATE_ES, DATE_NONE, DATE_NONE, DATE_NONE, DATE_NONE)
@@ -764,8 +752,6 @@ public class BombType extends AmmoType {
         bomb.cost = 50000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TM, 238);
         bomb.techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.E, AvailabilityValue.F, AvailabilityValue.D, AvailabilityValue.D)
               .setISAdvancement(2600, 2605, 2645, 2835, 3035)
@@ -775,6 +761,37 @@ public class BombType extends AmmoType {
               .setPrototypeFactions(Faction.TH)
               .setProductionFactions(Faction.TH)
               .setReintroductionFactions(Faction.FW);
+
+        return bomb;
+    }
+
+    /**
+     * A Recon Camera carried on an external hardpoint, taking the space of one bomb (TO:AUE p.150). The camera it gives
+     * the fighter is the {@code BombReconCamera} equipment; the pod itself does no damage.
+     */
+    private static BombType createReconCameraPod() {
+        BombType bomb = new BombType();
+
+        bomb.name = "Recon Camera Pod";
+        bomb.shortName = "ReconCameraPod";
+        bomb.setInternalName(BombTypeEnum.RECON_CAMERA.getInternalName());
+        bomb.damagePerShot = 0;
+        bomb.flags = bomb.flags.or(AmmoType.F_OTHER_BOMB);
+        bomb.rackSize = 1;
+        bomb.ammoType = AmmoTypeEnum.BOMB;
+        bomb.bombType = BombTypeEnum.RECON_CAMERA;
+        bomb.shots = 1;
+        bomb.bv = 0;
+        bomb.cost = 10000;
+        bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 150);
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
+              .setTechRating(TechRating.C)
+              .setAvailability(AvailabilityValue.B, AvailabilityValue.B, AvailabilityValue.B, AvailabilityValue.B)
+              .setISAdvancement(DATE_PS, DATE_PS, DATE_NONE, DATE_NONE, DATE_NONE)
+              .setISApproximate(false, false, false, false, false)
+              .setClanAdvancement(DATE_PS, DATE_PS, DATE_NONE, DATE_NONE, DATE_NONE)
+              .setClanApproximate(false, false, false, false, false)
+              .setStaticTechLevel(SimpleTechLevel.ADVANCED);
 
         return bomb;
     }
@@ -796,7 +813,7 @@ public class BombType extends AmmoType {
         bomb.bv = 112;
         bomb.cost = 12000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 172);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.E, AvailabilityValue.E, AvailabilityValue.D, AvailabilityValue.D)
               .setISAdvancement(2600, 2623, DATE_NONE, 2850, 3052)
@@ -825,7 +842,7 @@ public class BombType extends AmmoType {
         bomb.bv = 10;
         bomb.cost = 7000;
         bomb.rulesRefs = rulesRefs(SourceBookCode.TO_AUE, 172);
-        bomb.techAdvancement.setTechBase(TechBase.ALL).setIntroLevel(false).setUnofficial(false)
+        bomb.techAdvancement.setTechBase(TechBase.ALL)
               .setTechRating(TechRating.B)
               .setAvailability(AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C)
               .setISAdvancement(DATE_PS, DATE_PS, DATE_PS, DATE_NONE, DATE_NONE)

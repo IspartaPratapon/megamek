@@ -32,9 +32,7 @@
  */
 package megamek.client.ui.dialogs.buttonDialogs;
 
-import java.awt.Container;
-import java.awt.FlowLayout;
-import java.awt.GridLayout;
+import java.awt.*;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,14 +41,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Vector;
 import java.util.stream.Collectors;
-import javax.swing.JButton;
-import javax.swing.JComboBox;
-import javax.swing.JComponent;
-import javax.swing.JFrame;
-import javax.swing.JLabel;
-import javax.swing.JPanel;
-import javax.swing.JScrollPane;
-import javax.swing.JSeparator;
+import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 
 import megamek.client.AbstractClient;
@@ -62,9 +53,9 @@ import megamek.client.bot.princess.PrincessException;
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.ClientGUI;
 import megamek.client.ui.enums.DialogResult;
+import megamek.common.Player;
 import megamek.common.game.Game;
 import megamek.common.preference.PreferenceManager;
-import megamek.common.Player;
 import megamek.logging.MMLogger;
 
 public class EditBotsDialog extends AbstractButtonDialog {
@@ -74,10 +65,10 @@ public class EditBotsDialog extends AbstractButtonDialog {
     private static final int REPLACE_WITH_PRINCESS_INDEX = 1;
 
     /**
-     * Index of the CASPAR replacement choice, present only when the experimental bot is enabled.
+     * Index of the CASPAR replacement choice, present only when the CASPAR bot is enabled.
      *
-     * <p>CASPAR is a hidden option: {@code UseCASPAR} defaults to off and is in no settings UI, so the choice is
-     * added to the combo box only when it is switched on. When it is off the box is exactly as it was.</p>
+     * <p>{@code UseCASPAR} defaults to on and is in no settings UI, so the choice is added to the combo box
+     * unless it is switched off. When it is off the box is exactly as it was.</p>
      */
     private static final int REPLACE_WITH_CASPAR_INDEX = 2;
 
@@ -85,7 +76,7 @@ public class EditBotsDialog extends AbstractButtonDialog {
     private static final int KICK_INDEX = 1;
     private static final int EDIT_CONFIG_INDEX = 2;
 
-    /** Whether the experimental CASPAR bot is offered as a replacement, from the {@code UseCASPAR} client setting. */
+    /** Whether the CASPAR bot is offered as a replacement, from the {@code UseCASPAR} client setting. */
     private final boolean casparAvailable = PreferenceManager.getClientPreferences().getUseCASPAR();
 
     /** A ClientGUI given to the dialog. */
@@ -191,7 +182,7 @@ public class EditBotsDialog extends AbstractButtonDialog {
                     // Princess otherwise. A remembered CASPAR with the option switched off falls back to
                     // Princess, since the choice is not in the box.
                     AIType savedType = game.getBotTypes().get(player.getName());
-                    boolean casparLeads = (null == savedType)
+                    boolean casparLeads = (savedType == null)
                           ? casparAvailable
                           : (casparAvailable && (AIType.CASPAR == savedType));
                     ghostChooser.setSelectedIndex(casparLeads

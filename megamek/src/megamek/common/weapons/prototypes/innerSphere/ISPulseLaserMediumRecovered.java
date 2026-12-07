@@ -42,11 +42,11 @@ import static megamek.common.game.IGame.LOGGER;
 
 import java.io.Serial;
 
-import megamek.common.SourceBookCode;
+import jakarta.annotation.Nullable;
 import megamek.common.SimpleTechLevel;
+import megamek.common.SourceBookCode;
 import megamek.common.ToHitData;
 import megamek.common.actions.WeaponAttackAction;
-import megamek.common.annotations.Nullable;
 import megamek.common.enums.AvailabilityValue;
 import megamek.common.enums.Faction;
 import megamek.common.enums.TechBase;
@@ -96,8 +96,6 @@ public class ISPulseLaserMediumRecovered extends PulseLaserWeapon {
         cost = 240000;
         rulesRefs = rulesRefs(SourceBookCode.IO_AE, 97);
         techAdvancement.setTechBase(TechBase.IS)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.E)
               .setAvailability(AvailabilityValue.X, AvailabilityValue.F, AvailabilityValue.X, AvailabilityValue.X)
               .setISAdvancement(3031, DATE_NONE, DATE_NONE, 3037, DATE_NONE)

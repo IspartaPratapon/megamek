@@ -37,17 +37,18 @@ package megamek.common.loaders;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import jakarta.annotation.Nullable;
 import megamek.common.Configuration;
 import megamek.common.MPCalculationSetting;
 import megamek.common.TechConstants;
 import megamek.common.alphaStrike.ASUnitType;
 import megamek.common.alphaStrike.AlphaStrikeElement;
 import megamek.common.alphaStrike.conversion.ASConverter;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.battleArmor.BattleArmorHandles;
 import megamek.common.battlefieldSupport.BattlefieldSupportAsset;
@@ -427,7 +428,7 @@ public class MekSummaryCache {
                         File fSource = ms.getSourceFile();
                         if (fSource.exists()) {
                             vMeks.addElement(ms);
-                            if (null == ms.getEntryName()) {
+                            if (ms.getEntryName() == null) {
                                 sKnownFiles.add(fSource.toString());
                             } else {
                                 sKnownFiles.add(ms.getEntryName());
@@ -473,6 +474,105 @@ public class MekSummaryCache {
         done();
     }
 
+    /**
+     * The folders the unit list reads besides the official units folder: the internal user data folder, the user
+     * directory set in the client settings, and the units folder of each story arc. Only folders that exist are
+     * listed.
+     *
+     * @return the user unit folders, in the order they are read
+     */
+    private static List<File> getUserUnitFolders() {
+        List<File> folders = new ArrayList<>();
+        File userDataUnits = new File(Configuration.userDataDir(), Configuration.unitsDir().toString());
+        if (userDataUnits.isDirectory()) {
+            folders.add(userDataUnits);
+        }
+
+        String userDirectory = PreferenceManager.getClientPreferences().getUserDir();
+        File userDirectoryFolder = new File(userDirectory, "");
+        if (!userDirectory.isBlank() && userDirectoryFolder.isDirectory()) {
+            folders.add(userDirectoryFolder);
+        }
+
+        File storyArcsDir = Configuration.storyArcsDir();
+        File[] storyArcs = storyArcsDir.isDirectory() ? storyArcsDir.listFiles() : null;
+        if (storyArcs != null) {
+            for (File storyArc : storyArcs) {
+                File storyArcUnitsDir = new File(storyArc.getPath() + "/data/mekfiles");
+                if (storyArc.isDirectory() && storyArcUnitsDir.isDirectory()) {
+                    folders.add(storyArcUnitsDir);
+                }
+            }
+        }
+        return folders;
+    }
+
+    /**
+     * @param folderName the name of a folder inside a unit folder
+     *
+     * @return {@code true} if the unit list never reads that folder: "unsupported" holds units with features MegaMek
+     *       does not have yet, ".mml_tmp" holds MegaMekLab's backups of unsaved work, and "_svn" and ".svn" are
+     *       Subversion work folders
+     */
+    private static boolean isSkippedFolder(String folderName) {
+        return folderName.equalsIgnoreCase("unsupported")
+              || folderName.equalsIgnoreCase(".mml_tmp")
+              || folderName.equalsIgnoreCase("_svn")
+              || folderName.equalsIgnoreCase(".svn");
+    }
+
+    /**
+     * Tells whether a unit file saved at the given place would be read into the unit list, so a program that saves a
+     * design and then looks it up by name, as a MekHQ refit does, can refuse a place the list never reads before it
+     * saves. The file itself need not exist yet. Unofficial units are counted as read, as they are when the list is
+     * loaded with unofficial units included.
+     *
+     * @param unitFile where the unit file is or would be saved
+     *
+     * @return {@code true} if the file is inside the official units folder or one of the user unit folders, and not
+     *       inside a folder the unit list skips
+     */
+    public static boolean isInUnitListFolder(File unitFile) {
+        Path filePath;
+        try {
+            filePath = unitFile.getCanonicalFile().toPath();
+        } catch (IOException exception) {
+            logger.warn(exception, "Could not resolve {}, so it is not counted as in a unit folder", unitFile);
+            return false;
+        }
+
+        List<File> unitFolders = new ArrayList<>();
+        unitFolders.add(Configuration.unitsDir());
+        unitFolders.addAll(getUserUnitFolders());
+        for (File unitFolder : unitFolders) {
+            Path folderPath;
+            try {
+                folderPath = unitFolder.getCanonicalFile().toPath();
+            } catch (IOException exception) {
+                logger.warn(exception, "Could not resolve the unit folder {}", unitFolder);
+                continue;
+            }
+            if (filePath.startsWith(folderPath) && !isInsideSkippedFolder(folderPath, filePath)) {
+                return true;
+            }
+        }
+        logger.debug("{} is not inside any folder the unit list reads", filePath);
+        return false;
+    }
+
+    private static boolean isInsideSkippedFolder(Path unitFolder, Path filePath) {
+        Path foldersBetween = unitFolder.relativize(filePath).getParent();
+        if (foldersBetween == null) {
+            return false;
+        }
+        for (Path folder : foldersBetween) {
+            if (isSkippedFolder(folder.toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void checkForChanges(boolean ignoreUnofficial, Vector<MekSummary> vMeks,
           Set<String> sKnownFiles, long lLastCheck) {
         // load any changes since the last check time
@@ -482,34 +582,8 @@ public class MekSummaryCache {
         // Official units are in the internal dir, not in the user dirs or story arcs
         // dir
         if (!ignoreUnofficial) {
-            // load units from the MM internal user data dir
-            File userDataUnits = new File(Configuration.userDataDir(), Configuration.unitsDir().toString());
-            if (userDataUnits.isDirectory()) {
-                bNeedsUpdate |= loadMeksFromDirectory(vMeks, sKnownFiles, lLastCheck, userDataUnits, false);
-            }
-
-            // load units from the external user data dir
-            String userDir = PreferenceManager.getClientPreferences().getUserDir();
-            File userDataUnits2 = new File(userDir, "");
-            if (!userDir.isBlank() && userDataUnits2.isDirectory()) {
-                bNeedsUpdate |= loadMeksFromDirectory(vMeks, sKnownFiles, lLastCheck, userDataUnits2, false);
-            }
-
-            // load units from story arcs
-            File storyArcsDir = Configuration.storyArcsDir();
-            if (storyArcsDir.exists() && storyArcsDir.isDirectory()) {
-                File[] storyArcsFiles = storyArcsDir.listFiles();
-                if (storyArcsFiles != null) {
-                    for (File file : storyArcsFiles) {
-                        if (file.isDirectory()) {
-                            File storyArcUnitsDir = new File(file.getPath() + "/data/mekfiles");
-                            if (storyArcUnitsDir.exists() && storyArcUnitsDir.isDirectory()) {
-                                bNeedsUpdate |= loadMeksFromDirectory(vMeks, sKnownFiles, lLastCheck, storyArcUnitsDir,
-                                      false);
-                            }
-                        }
-                    }
-                }
+            for (File userUnitFolder : getUserUnitFolders()) {
+                bNeedsUpdate |= loadMeksFromDirectory(vMeks, sKnownFiles, lLastCheck, userUnitFolder, false);
             }
         }
 
@@ -714,7 +788,7 @@ public class MekSummaryCache {
             File source = mekSummary.getSourceFile();
             if (source.exists()) {
                 units.add(mekSummary);
-                if (null == mekSummary.getEntryName()) {
+                if (mekSummary.getEntryName() == null) {
                     knownFiles.add(source.toString());
                 } else {
                     knownFiles.add(mekSummary.getEntryName());
@@ -962,6 +1036,7 @@ public class MekSummaryCache {
 
         ms.setTechLevel(e.getStaticTechLevel().toString());
         ms.setTechLevelCode(e.getStaticTechLevel().ordinal());
+        ms.setTechRating(e.getTechRating());
         ms.setTechBase(e.getTechBaseDescription());
 
         ms.setFailedToLoadEquipment(e.getFailedEquipment().hasNext());
@@ -1198,21 +1273,13 @@ public class MekSummaryCache {
                     continue;
                 }
                 if (f.isDirectory()) {
-                    if (f.getName().equalsIgnoreCase("unsupported") || f.getName().equalsIgnoreCase(".mml_tmp")) {
-                        // Meks in "unsupported" are ignored because
-                        // they have features not implemented in MM yet.
-                        //
-                        // Meks in ".mml_tmp" are created by MML to back up unsaved work,
-                        // and should only be loaded by the MML unit recovery process.
+                    // Units in ".mml_tmp" should only be loaded by the MegaMekLab unit recovery process
+                    if (isSkippedFolder(f.getName())) {
                         continue;
                     } else if (f.getName().equalsIgnoreCase("unofficial") && ignoreUnofficial) {
                         // Meks in this directory are ignored because
                         // they are unofficial, and we don't want those right
                         // now.
-                        continue;
-                    } else if (f.getName().equalsIgnoreCase("_svn")
-                          || f.getName().equalsIgnoreCase(".svn")) {
-                        // This is a Subversion work directory. Let's ignore it.
                         continue;
                     }
                     // recursion is fun
@@ -1286,6 +1353,7 @@ public class MekSummaryCache {
         }
         loadReport.append("  Looking in zip file ").append(fZipFile.getPath())
               .append("...\n");
+        List<MekSummary> reloadedSummaries = new ArrayList<>();
 
         for (Enumeration<?> i = zFile.entries(); i.hasMoreElements(); ) {
             if (shouldStopLoading()) {
@@ -1320,7 +1388,7 @@ public class MekSummaryCache {
                       zFile.getInputStream(zEntry), zEntry.getName());
                 Entity e = mfp.getEntity();
                 MekSummary ms = getSummary(e, fZipFile, zEntry.getName());
-                vMeks.addElement(ms);
+                reloadedSummaries.add(ms);
                 sKnownFiles.add(zEntry.getName());
                 bNeedsUpdate = true;
                 thisZipFileCount++;
@@ -1354,10 +1422,36 @@ public class MekSummaryCache {
             logger.error("", ex);
         }
 
+        // A reloaded entry replaces every cached summary of it. Adding beside them would keep the stale copies,
+        // so a cache refreshed after each upgrade would gain one more copy of every unit in the zip.
+        removeCachedZipSummaries(vMeks, fZipFile, reloadedSummaries);
+        vMeks.addAll(reloadedSummaries);
+
         loadReport.append("  ...loaded ").append(thisZipFileCount)
               .append(" files.\n");
 
         return bNeedsUpdate;
+    }
+
+    /**
+     * Removes the cached summaries of the zip entries that were just read again.
+     *
+     * @param summaries          the summaries to remove from
+     * @param zipFile            the zip file the entries belong to
+     * @param reloadedSummaries  the fresh summaries; any cached summary with the same zip entry is removed
+     */
+    private static void removeCachedZipSummaries(Vector<MekSummary> summaries, File zipFile,
+          List<MekSummary> reloadedSummaries) {
+        if (reloadedSummaries.isEmpty()) {
+            return;
+        }
+        Set<String> entryNames = new HashSet<>();
+        for (MekSummary reloadedSummary : reloadedSummaries) {
+            entryNames.add(reloadedSummary.getEntryName());
+        }
+        // removeIf compacts the vector in one pass; removing through an iterator would shift it once per removal
+        summaries.removeIf(summary -> zipFile.equals(summary.getSourceFile())
+              && entryNames.contains(summary.getEntryName()));
     }
 
     private void addLookupNames() {
@@ -1366,29 +1460,45 @@ public class MekSummaryCache {
             try (FileInputStream fis = new FileInputStream(lookupNames);
                   InputStreamReader isr = new InputStreamReader(fis, StandardCharsets.UTF_8);
                   BufferedReader br = new BufferedReader(isr)) {
+                List<String> lines = new ArrayList<>();
                 String line;
-                String lookupName;
-                String entryName;
-                while (null != (line = br.readLine())) {
-                    if (line.startsWith("#")) {
-                        continue;
-                    }
-                    int index = line.indexOf('|');
-                    if (index > 0) {
-                        lookupName = line.substring(0, index);
-                        entryName = line.substring(index + 1);
-                        if (!nameMap.containsKey(lookupName)) {
-                            MekSummary ms = nameMap.get(entryName);
-                            if (null != ms) {
-                                nameMap.put(lookupName, ms);
-                            }
-                        }
-                    }
+                while ((line = br.readLine()) != null) {
+                    lines.add(line);
                 }
+                int unresolved = addLookupNames(nameMap, lines);
+                logger.debug("[UnitNameChanges] {} old unit names in {} lead to no current unit", unresolved,
+                      FILENAME_LOOKUP);
             } catch (Exception ex) {
                 logger.error("", ex);
             }
         }
+    }
+
+    /**
+     * Makes every old unit name of the rename list find the unit's current summary. A unit renamed more than once is
+     * followed through all its renames, whatever order the lines are in. A name that already has a unit is left
+     * alone.
+     *
+     * @param nameMap the unit summaries by name; the old names are added to it
+     * @param lines   the lines of the rename list, {@code old name|new name}
+     *
+     * @return how many old names lead to no current unit
+     */
+    static int addLookupNames(Map<String, MekSummary> nameMap, List<String> lines) {
+        Map<String, String> renames = UnitNameChanges.parse(lines);
+        int unresolved = 0;
+        for (String lookupName : renames.keySet()) {
+            if (nameMap.containsKey(lookupName)) {
+                continue;
+            }
+            String currentName = UnitNameChanges.resolve(renames, lookupName, nameMap::containsKey);
+            if (currentName == null) {
+                unresolved++;
+            } else {
+                nameMap.put(lookupName, nameMap.get(currentName));
+            }
+        }
+        return unresolved;
     }
 
     public int getCacheCount() {

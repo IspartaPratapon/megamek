@@ -160,7 +160,8 @@ final class GameOptionsPresentation {
               OptionsConstants.BASE_BLIND_DROP,
               OptionsConstants.BASE_REAL_BLIND_DROP,
               OptionsConstants.BASE_SET_ARTY_PLAYER_HOME_EDGE,
-              OptionsConstants.BASE_SET_PLAYER_DEPLOYMENT_TO_PLAYER_0);
+              OptionsConstants.BASE_SET_PLAYER_DEPLOYMENT_TO_PLAYER_0,
+              OptionsConstants.BASE_WALK_ON_DEPLOYMENT);
         register(BASIC, GENERAL_MATCH_SETUP, "general.matchSetup.interface",
               OptionsConstants.BASE_LOBBY_AMMO_DUMP,
               OptionsConstants.BASE_DUMPING_FROM_ROUND,
@@ -214,13 +215,20 @@ final class GameOptionsPresentation {
               OptionsConstants.VICTORY_BV_DESTROYED_PERCENT,
               OptionsConstants.VICTORY_USE_BV_RATIO,
               OptionsConstants.VICTORY_BV_RATIO_PERCENT);
+        // the two kill conditions share a row; Use Objectives follows on its own so it renders as a
+        // full-width row rather than being packed into the right-hand column where it went unseen, and
+        // the victory point settings that depend on it come straight after
         register(VICTORY, GENERAL_VICTORY_AND_GAME_MASTER, "victory.alternate",
               OptionsConstants.VICTORY_USE_GAME_TURN_LIMIT,
               OptionsConstants.VICTORY_GAME_TURN_LIMIT,
+              OptionsConstants.VICTORY_COMMANDER_KILLED,
               OptionsConstants.VICTORY_USE_KILL_COUNT,
               OptionsConstants.VICTORY_GAME_KILL_COUNT,
-              OptionsConstants.VICTORY_COMMANDER_KILLED,
-              OptionsConstants.VICTORY_USE_OBJECTIVES);
+              OptionsConstants.VICTORY_USE_OBJECTIVES,
+              OptionsConstants.VICTORY_VP_WIN_THRESHOLD,
+              OptionsConstants.VICTORY_VP_SUDDEN_DEATH,
+              OptionsConstants.VICTORY_USE_SENSOR_CHECK,
+              OptionsConstants.VICTORY_SCAN_EXIT_TURN);
 
         register(ALLOWED_UNITS, GENERAL_UNITS_AND_TECHNOLOGY, "allowedUnits.availability",
               OptionsConstants.ALLOWED_CANON_ONLY,
@@ -249,6 +257,7 @@ final class GameOptionsPresentation {
         register(ADVANCED_RULES, RULES_SENSORS, "rules.sensors.detection",
               OptionsConstants.ADVANCED_TAC_OPS_SENSORS,
               OptionsConstants.ADVANCED_TAC_OPS_BAP,
+              OptionsConstants.ADVANCED_TAC_OPS_SCANNING,
               OptionsConstants.ADVANCED_INCLUSIVE_SENSOR_RANGE,
               OptionsConstants.ADVANCED_SENSORS_DETECT_ALL,
               OptionsConstants.ADVANCED_MAG_SCAN_NO_HILLS,
@@ -286,7 +295,8 @@ final class GameOptionsPresentation {
               OptionsConstants.ADVANCED_GROUND_MOVEMENT_VEHICLES_CAN_EJECT,
               OptionsConstants.ADVANCED_GROUND_MOVEMENT_EJECTED_PILOTS_FLEE,
               OptionsConstants.ADVANCED_GROUND_MOVEMENT_AUTO_ABANDON_UNIT,
-              OptionsConstants.RPG_CONDITIONAL_EJECTION);
+              OptionsConstants.RPG_CONDITIONAL_EJECTION,
+              OptionsConstants.RPG_COMBAT_SUITS);
         register(ADVANCED_RULES, RULES_SPECIAL_SYSTEMS, "rules.specialSystems.systems",
               OptionsConstants.ADVANCED_TAC_OPS_MOBILE_HQS,
               OptionsConstants.ADVANCED_TAC_OPS_SELF_DESTRUCT,
@@ -362,6 +372,7 @@ final class GameOptionsPresentation {
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_START_FIRE,
               OptionsConstants.ADVANCED_COMBAT_FOREST_FIRES_NO_SMOKE,
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_HEAT,
+              OptionsConstants.ADVANCED_COMBAT_TAC_OPS_AVOIDING_SHUTDOWN,
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_COOLANT_FAILURE,
               OptionsConstants.ADVANCED_COMBAT_MAX_EXTERNAL_HEAT);
 
@@ -389,6 +400,9 @@ final class GameOptionsPresentation {
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_BA_CRITICAL_SLOTS,
               OptionsConstants.ADVANCED_COMBAT_TAC_OPS_BA_VS_BA,
               OptionsConstants.ADVANCED_COMBAT_PROTOMEKS_SAFE_FROM_INFERNOS);
+        register(ADVANCED_COMBAT, COMBAT_UNITS, "combat.units.infantryActions",
+              OptionsConstants.ADVANCED_COMBAT_INFANTRY_ACTION_COMMITTED_UNITS_HOLD,
+              OptionsConstants.ADVANCED_COMBAT_INFANTRY_ACTION_DEFENDER_WITHDRAWAL);
     }
 
     private static void registerGroundMovementOptions() {
@@ -503,8 +517,7 @@ final class GameOptionsPresentation {
 
         register(RPG, INITIATIVE_AND_PILOTS_ABILITIES, "rpg.core",
               OptionsConstants.RPG_PILOT_ADVANTAGES,
-              OptionsConstants.EDGE,
-              OptionsConstants.RPG_MANEI_DOMINI);
+              OptionsConstants.EDGE);
         register(RPG, INITIATIVE_AND_PILOTS_ABILITIES, "rpg.initiative",
               OptionsConstants.RPG_INDIVIDUAL_INITIATIVE,
               OptionsConstants.RPG_COMMAND_INIT);
@@ -540,6 +553,7 @@ final class GameOptionsPresentation {
           int order) {
         return new PageDefinition(id, categoryId, iconGroupId, "", advanced, order);
     }
+
     private static PageDefinition directPage(String id, String iconGroupId, boolean advanced, int order) {
         return new PageDefinition(id, "", iconGroupId, "", advanced, order);
     }

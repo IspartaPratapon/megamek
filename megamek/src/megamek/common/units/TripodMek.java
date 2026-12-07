@@ -131,6 +131,7 @@ public class TripodMek extends MekWithArms {
     @Override
     public int getWalkMP(MPCalculationSetting mpCalculationSetting) {
         int mp = getOriginalWalkMP();
+        int baseWalkMP = mp;
         int legsDestroyed = 0;
         int hipHits = 0;
         int actuatorHits = 0;
@@ -178,6 +179,7 @@ public class TripodMek extends MekWithArms {
             // leg damage effects
             if (legsDestroyed > 0) {
                 mp = (legsDestroyed == 1) ? 1 : 0;
+                baseWalkMP = mp;
             }
 
             if (mp > 0) {
@@ -190,9 +192,11 @@ public class TripodMek extends MekWithArms {
                 mp = Game.rulesManager.getRulesUnits().getMinimumMP(mp);
             }
         }
-        if (hasShield()) {
-            mp -= getNumberOfShields(MiscTypeFlag.S_SHIELD_LARGE);
-            mp -= getNumberOfShields(MiscTypeFlag.S_SHIELD_MEDIUM);
+        if (!mpCalculationSetting.ignoreShield() && hasShield()) {
+            int reduceMPbyShield = getNumberOfShields(MiscTypeFlag.S_SHIELD_LARGE) + getNumberOfShields(MiscTypeFlag.S_SHIELD_MEDIUM);
+            reduceMPbyShield = Game.rulesManager.getRulesMovement().reduceMovementWithShields(reduceMPbyShield,
+                  baseWalkMP);
+            mp -= reduceMPbyShield;
         }
 
         if (!mpCalculationSetting.ignoreModularArmor() && hasModularArmor()) {
@@ -232,7 +236,7 @@ public class TripodMek extends MekWithArms {
             mp = Math.max(mp - getCargoMpReduction(this), 0);
         }
 
-        if (!mpCalculationSetting.ignoreWeather() && (null != game)) {
+        if (!mpCalculationSetting.ignoreWeather() && (game != null)) {
             PlanetaryConditions conditions = game.getPlanetaryConditions();
             int weatherMod = conditions.getMovementMods(this);
             mp = Math.max(mp + weatherMod, 0);
@@ -284,28 +288,8 @@ public class TripodMek extends MekWithArms {
             roll.addModifier(-1, "tripod bonus");
         }
 
-        for (int loc : List.of(LOC_LEFT_LEG, LOC_RIGHT_LEG, LOC_CENTER_LEG)) {
-            if (isLocationBad(loc)) {
-                roll.addModifier(5, getLocationName(loc) + " destroyed");
-            } else {
-                if (getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_HIP, loc) > 0) {
-                    roll.addModifier(2, getLocationName(loc) + " Hip Actuator destroyed");
-                    if (!gameOptions()
-                          .booleanOption(OptionsConstants.ADVANCED_GROUND_MOVEMENT_TAC_OPS_LEG_DAMAGE)) {
-                        continue;
-                    }
-                }
-                if (getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_UPPER_LEG, loc) > 0) {
-                    roll.addModifier(1, getLocationName(loc) + " Upper Leg Actuator destroyed");
-                }
-                if (getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_LOWER_LEG, loc) > 0) {
-                    roll.addModifier(1, getLocationName(loc) + " Lower Leg Actuator destroyed");
-                }
-                if (getBadCriticalSlots(CriticalSlot.TYPE_SYSTEM, Mek.ACTUATOR_FOOT, loc) > 0) {
-                    roll.addModifier(1, getLocationName(loc) + " Foot Actuator destroyed");
-                }
-            }
-        }
+        Game.rulesManager.getRulesPSR().legDamageModifiers(this, roll, gameOptions()
+              .booleanOption(OptionsConstants.ADVANCED_GROUND_MOVEMENT_TAC_OPS_LEG_DAMAGE));
 
         return super.addEntityBonuses(roll);
     }

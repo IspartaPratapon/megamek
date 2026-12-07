@@ -32,8 +32,8 @@
  */
 package megamek.client.ui.panels;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -47,40 +47,23 @@ import java.awt.Component;
 import java.awt.Container;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
-import java.awt.event.MouseEvent;
 import java.io.File;
 import java.lang.reflect.InvocationTargetException;
-import java.util.ArrayList;
-import java.util.Enumeration;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Optional;
-import java.util.ResourceBundle;
-import java.util.Set;
+import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import javax.swing.JCheckBox;
-import javax.swing.JComboBox;
-import javax.swing.JComponent;
-import javax.swing.JEditorPane;
-import javax.swing.JLabel;
-import javax.swing.JSpinner;
-import javax.swing.JTree;
-import javax.swing.JTextField;
-import javax.swing.SpinnerNumberModel;
-import javax.swing.SwingUtilities;
+import javax.swing.*;
 import javax.swing.border.TitledBorder;
 import javax.swing.tree.TreePath;
 
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.DialogOptionListener;
+import megamek.client.ui.clientGUI.GUIPreferences;
 import megamek.client.ui.settings.CollapsibleSectionPanel;
 import megamek.client.ui.settings.SettingsHelpPanel;
+import megamek.client.ui.settings.SettingsHoverTestSupport;
 import megamek.client.ui.settings.SettingsNavigationPanel;
 import megamek.client.ui.settings.SettingsPagePanel;
 import megamek.client.ui.util.UIUtil;
@@ -90,9 +73,26 @@ import megamek.common.options.GameOptions;
 import megamek.common.options.IOption;
 import megamek.common.options.IOptionGroup;
 import megamek.common.options.OptionsConstants;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class GameOptionsPaneTest {
+    private boolean originalExpansionPreference;
+
+    @BeforeEach
+    void setExpansionPreference() {
+        originalExpansionPreference = GUIPreferences.getInstance().getExpandOptionSections();
+        GUIPreferences.getInstance().setExpandOptionSections(true);
+    }
+
+    @AfterEach
+    void restoreExpansionPreference() {
+        GUIPreferences.getInstance().setExpandOptionSections(originalExpansionPreference);
+    }
+
     private static final String IMPORTANT_SYMBOL = Character.toString(0xE002);
     private static final String ADVANCED_SYMBOL = Character.toString(0xE8B8);
     private static final String UNOFFICIAL_SYMBOL = Character.toString(0xEA4B);
@@ -362,11 +362,7 @@ class GameOptionsPaneTest {
             movementTimer.setEditable(true);
             assertTrue(control.isEnabled());
 
-            MouseEvent enter = new MouseEvent(label, MouseEvent.MOUSE_ENTERED,
-                  System.currentTimeMillis(), 0, 0, 0, 0, false);
-            for (var listener : label.getMouseListeners()) {
-                listener.mouseEntered(enter);
-            }
+            SettingsHoverTestSupport.hoverAndSettle(label);
             JEditorPane helpText = findComponent(pane, JEditorPane.class);
             assertTrue(helpText.getText().contains("seconds"), helpText.getText());
             assertFalse(helpText.getText().contains("width=\"500\""), helpText.getText());
@@ -380,8 +376,10 @@ class GameOptionsPaneTest {
         });
     }
 
-    @Test
-    void matchSetupUsesClassifiedCollapsedSectionsAndStandardSize() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void matchSetupFollowsExpansionPreferenceAndStandardSize(boolean expanded) throws Exception {
+        GUIPreferences.getInstance().setExpandOptionSections(expanded);
         runOnEdt(() -> {
             GameOptions options = new GameOptions();
             DialogOptionComponentYPanel deployment = component(
@@ -391,8 +389,8 @@ class GameOptionsPaneTest {
 
             List<CollapsibleSectionPanel> sections = findSections(pane);
             assertEquals(2, sections.size());
-            assertFalse(sections.get(0).isExpanded());
-            assertFalse(sections.get(1).isExpanded());
+            assertEquals(expanded, sections.get(0).isExpanded());
+            assertEquals(expanded, sections.get(1).isExpanded());
             assertEquals(4, GameOptionsPane.legendEntries().size());
             assertEquals("Tooltip contains important information.",
                   GameOptionsPane.legendEntries().getFirst().description());
@@ -758,8 +756,10 @@ class GameOptionsPaneTest {
         }
     }
 
-    @Test
-    void searchExpandsOnlySectionContainingMatchingOption() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void searchExpandsMatchingSectionAndRestoresOriginalDefault(boolean expanded) throws Exception {
+        GUIPreferences.getInstance().setExpandOptionSections(expanded);
         runOnEdt(() -> {
             GameOptions options = new GameOptions();
             DialogOptionComponentYPanel deployment = component(
@@ -776,8 +776,8 @@ class GameOptionsPaneTest {
             assertFalse(lobby.isVisible());
 
             pane.setFilterText("");
-            assertFalse(sections.get(0).isExpanded());
-            assertFalse(sections.get(1).isExpanded());
+            assertEquals(expanded, sections.get(0).isExpanded());
+            assertEquals(expanded, sections.get(1).isExpanded());
             assertTrue(deployment.isVisible());
             assertTrue(lobby.isVisible());
         });
@@ -923,6 +923,7 @@ class GameOptionsPaneTest {
 
     @Test
     void gameOptionsLandingPageOwnsRulesSystemAndIsSelectedFirst() throws Exception {
+        GUIPreferences.getInstance().setExpandOptionSections(false);
         runOnEdt(() -> {
             GameOptions options = new GameOptions();
             List<GameOptionsPane.OptionGroup> groups = allOptionGroups(options);
@@ -1048,6 +1049,29 @@ class GameOptionsPaneTest {
     }
 
     @Test
+    void useObjectivesIsAFullWidthRowOfItsOwn() throws Exception {
+        // packed after Enemy Commander Destroyed it landed in the right-hand column and went unseen; the
+        // two kill conditions now share the grid and Use Objectives stands alone under them
+        runOnEdt(() -> {
+            GameOptions options = new GameOptions();
+            DialogOptionComponentYPanel commanderKilled = component(
+                  options.getOption(OptionsConstants.VICTORY_COMMANDER_KILLED));
+            DialogOptionComponentYPanel useKillCount = component(
+                  options.getOption(OptionsConstants.VICTORY_USE_KILL_COUNT));
+            DialogOptionComponentYPanel killCount = component(
+                  options.getOption(OptionsConstants.VICTORY_GAME_KILL_COUNT));
+            DialogOptionComponentYPanel useObjectives = component(
+                  options.getOption(OptionsConstants.VICTORY_USE_OBJECTIVES));
+
+            pane("victory", List.of(commanderKilled, useKillCount, killCount, useObjectives), option -> true);
+
+            assertTwoColumnCheckBoxGrid(commanderKilled, useKillCount);
+            assertLabelControlRow(killCount);
+            assertStandaloneCheckBox(useObjectives);
+        });
+    }
+
+    @Test
     void victoryNumericOptionsUseBoundedSpinnersAndKeepDefaults() throws Exception {
         runOnEdt(() -> {
             GameOptions options = new GameOptions();
@@ -1061,15 +1085,45 @@ class GameOptionsPaneTest {
                   options.getOption(OptionsConstants.VICTORY_GAME_TURN_LIMIT));
             DialogOptionComponentYPanel killCount = component(
                   options.getOption(OptionsConstants.VICTORY_GAME_KILL_COUNT));
+            DialogOptionComponentYPanel winThreshold = component(
+                  options.getOption(OptionsConstants.VICTORY_VP_WIN_THRESHOLD));
 
-            pane("victory", List.of(conditions, destroyedPercent, ratioPercent, turnLimit, killCount),
-                  option -> true);
+            pane("victory", List.of(conditions, destroyedPercent, ratioPercent, turnLimit, killCount,
+                  winThreshold), option -> true);
 
             assertIntegerSpinner(conditions, 1, 100, 1);
             assertIntegerSpinner(destroyedPercent, 1, 100, 100);
             assertIntegerSpinner(ratioPercent, 1, 10_000, 300);
             assertIntegerSpinner(turnLimit, 1, 10_000, 10);
             assertIntegerSpinner(killCount, 1, 10_000, 4);
+            // zero is how the threshold is switched off, so it is the floor rather than one
+            assertIntegerSpinner(winThreshold, 0, 10_000, 0);
+        });
+    }
+
+    @Test
+    void victoryNumbersAreGreyedUntilTheirMasterSwitchIsOn() throws Exception {
+        // a turn limit with "Force game end at turn limit" off does nothing, as does a victory point
+        // threshold with Use Objectives off; the pane used to offer both as if they counted
+        runOnEdt(() -> {
+            GameOptions options = new GameOptions();
+            DialogOptionComponentYPanel useTurnLimit = component(
+                  options.getOption(OptionsConstants.VICTORY_USE_GAME_TURN_LIMIT));
+            DialogOptionComponentYPanel turnLimit = component(
+                  options.getOption(OptionsConstants.VICTORY_GAME_TURN_LIMIT));
+            DialogOptionComponentYPanel useObjectives = component(
+                  options.getOption(OptionsConstants.VICTORY_USE_OBJECTIVES));
+            DialogOptionComponentYPanel suddenDeath = component(
+                  options.getOption(OptionsConstants.VICTORY_VP_SUDDEN_DEATH));
+
+            pane("victory", List.of(useTurnLimit, turnLimit, useObjectives, suddenDeath), option -> true);
+
+            assertFalse(turnLimit.getEditable());
+            assertFalse(suddenDeath.getEditable());
+            useTurnLimit.settingsCheckBox().setSelected(true);
+            useObjectives.settingsCheckBox().setSelected(true);
+            assertTrue(turnLimit.getEditable());
+            assertTrue(suddenDeath.getEditable());
         });
     }
 
@@ -1237,11 +1291,7 @@ class GameOptionsPaneTest {
 
             JLabel ghostTargetModeLabel = ghostTargetMode.settingsLabel();
             assertTrue(ghostTargetModeLabel.getText().contains(IMPORTANT_SYMBOL), ghostTargetModeLabel.getText());
-            MouseEvent enter = new MouseEvent(ghostTargetModeLabel, MouseEvent.MOUSE_ENTERED,
-                  System.currentTimeMillis(), 0, 0, 0, 0, false);
-            for (var listener : ghostTargetModeLabel.getMouseListeners()) {
-                listener.mouseEntered(enter);
-            }
+            SettingsHoverTestSupport.hoverAndSettle(ghostTargetModeLabel);
             String detailsText = findComponent(pane, JEditorPane.class).getText();
             assertTrue(detailsText.contains("Area Effect uses the original MegaMek ECM bubble behavior"), detailsText);
             assertFalse(detailsText.contains("Legacy:"), detailsText);
@@ -1569,11 +1619,7 @@ class GameOptionsPaneTest {
             assertTrue(checkBox.getText().contains(IMPORTANT_SYMBOL));
             assertTrue(checkBox.getText().contains(LEGACY_SYMBOL));
 
-            MouseEvent enter = new MouseEvent(checkBox, MouseEvent.MOUSE_ENTERED,
-                  System.currentTimeMillis(), 0, 0, 0, 0, false);
-            for (var listener : checkBox.getMouseListeners()) {
-                listener.mouseEntered(enter);
-            }
+            SettingsHoverTestSupport.hoverAndSettle(checkBox);
             String detailsText = findComponent(pane, JEditorPane.class).getText();
             assertTrue(detailsText.contains("Gunnery Laser"), detailsText);
             assertTrue(detailsText.contains("Gunnery Missile"), detailsText);

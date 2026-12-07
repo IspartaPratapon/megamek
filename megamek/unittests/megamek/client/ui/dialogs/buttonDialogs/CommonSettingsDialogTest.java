@@ -32,17 +32,20 @@
  */
 package megamek.client.ui.dialogs.buttonDialogs;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Container;
 import java.awt.Dimension;
+import java.awt.GraphicsEnvironment;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
@@ -51,25 +54,11 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Hashtable;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import javax.swing.JButton;
-import javax.swing.JCheckBox;
-import javax.swing.JComboBox;
-import javax.swing.JComponent;
-import javax.swing.DefaultListModel;
-import javax.swing.JLabel;
-import javax.swing.JList;
-import javax.swing.ListSelectionModel;
-import javax.swing.JPanel;
-import javax.swing.JScrollPane;
-import javax.swing.JSlider;
-import javax.swing.JSpinner;
-import javax.swing.JTextArea;
-import javax.swing.JTextField;
-import javax.swing.SwingConstants;
+import javax.swing.*;
 
 import megamek.client.ui.Messages;
 import megamek.client.ui.buttons.ColourSelectorButton;
@@ -83,6 +72,7 @@ import megamek.client.ui.settings.SettingsPagePanel;
 import megamek.client.ui.util.KeyCommandBind;
 import megamek.client.ui.util.PlayerColour;
 import megamek.client.ui.util.UIUtil;
+import megamek.common.equipment.SensorFamily;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -164,6 +154,8 @@ class CommonSettingsDialogTest {
         JComboBox<String> localeControl = new JComboBox<>(new String[] { "English", "Deutsch" });
         JLabel scaleLabel = new JLabel(Messages.getString("CommonSettingsDialog.guiScale"));
         JSlider scaleControl = CommonSettingsDialog.createGuiScaleSlider();
+        JCheckBox expandOptionSections = new JCheckBox(
+              Messages.getString("CommonSettingsDialog.expandOptionSections"));
         JLabel userFilesLabel = new JLabel(Messages.getString("CommonSettingsDialog.userDir"));
         JTextField userFilesField = new JTextField("C:/Users/test/MegaMek", 20);
         JPanel userFilesControl = CommonSettingsDialog.applicationPathControl(
@@ -181,7 +173,7 @@ class CommonSettingsDialogTest {
         List<Integer> naturalLabelWidths = labels.stream().map(label -> label.getPreferredSize().width).toList();
 
         JPanel localeSection = settingsGroup(List.of(row(localeLabel, localeControl)));
-        JPanel scaleSection = settingsGroup(List.of(row(scaleLabel, scaleControl)));
+        JPanel scaleSection = settingsGroup(List.of(row(scaleLabel, scaleControl), row(expandOptionSections)));
         JPanel userFilesSection = settingsGroup(List.of(row(userFilesLabel, userFilesControl)));
         JPanel mmlSection = settingsGroup(List.of(row(mmlLabel, mmlControl)));
         JPanel themeSection = settingsGroup(List.of(
@@ -201,6 +193,9 @@ class CommonSettingsDialogTest {
             assertAlignedBalancedRows(laidOutPane, rows);
             assertComponentWithinParent(userFilesField);
             assertComponentWithinParent(mmlField);
+            assertComponentWithinParent(expandOptionSections);
+            assertTrue(expandOptionSections.getWidth() > 0);
+            assertTrue(expandOptionSections.getY() >= scaleControl.getY() + scaleControl.getHeight());
         });
     }
 
@@ -1371,12 +1366,15 @@ class CommonSettingsDialogTest {
         JSlider volumeSlider = new JSlider(0, 100);
         volumeSlider.setToolTipText("Master volume help");
         JCheckBox chatMute = new JCheckBox(Messages.getString("CommonSettingsDialog.soundMuteChat"));
+        JCheckBox soundPrompt = new JCheckBox(Messages.getString("CommonSettingsDialog.soundPrompt"));
         JTextField chatSoundFile = new JTextField(5);
         JCheckBox myTurnMute = new JCheckBox(Messages.getString("CommonSettingsDialog.soundMuteMyTurn"));
         JTextField myTurnSoundFile = new JTextField(5);
         JCheckBox otherTurnsMute = new JCheckBox(
             Messages.getString("CommonSettingsDialog.soundMuteOthersTurn"));
         JTextField otherTurnsSoundFile = new JTextField(5);
+        JCheckBox pingMute = new JCheckBox(Messages.getString("CommonSettingsDialog.soundMutePing"));
+        JTextField pingSoundFile = new JTextField(5);
         int otherTurnsMuteWidth = otherTurnsMute.getPreferredSize().width;
         assertTrue(otherTurnsMuteWidth <= UIUtil.scaleForGUI(SettingsFormPanel.DEFAULT_LABEL_WIDTH));
 
@@ -1384,7 +1382,8 @@ class CommonSettingsDialogTest {
               volumeLabel, volumeSlider,
               chatMute, chatSoundFile,
               myTurnMute, myTurnSoundFile,
-              otherTurnsMute, otherTurnsSoundFile);
+              otherTurnsMute, otherTurnsSoundFile,
+              pingMute, pingSoundFile, soundPrompt);
 
         assertEquals(2, content.getComponentCount());
         JPanel volumeSection = (JPanel) content.getComponent(0);
@@ -1420,22 +1419,28 @@ class CommonSettingsDialogTest {
         JPanel notificationGrid = findNamedPanel(notificationsSection,
             "pnlCommonSettingsAudioNotificationGrid");
         assertSame(notificationsSection, notificationGrid);
-        assertEquals(6, notificationGrid.getComponentCount());
+        assertEquals(10, notificationGrid.getComponentCount());
         JPanel chatSoundControl = (JPanel) notificationGrid.getComponent(1);
         JPanel myTurnSoundControl = (JPanel) notificationGrid.getComponent(3);
         JPanel otherTurnsSoundControl = (JPanel) notificationGrid.getComponent(5);
+        JPanel pingSoundControl = (JPanel) notificationGrid.getComponent(7);
         assertCell(notificationGrid, chatMute, 0, 0);
         assertCell(notificationGrid, chatSoundControl, 1, 0);
         assertCell(notificationGrid, myTurnMute, 0, 1);
         assertCell(notificationGrid, myTurnSoundControl, 1, 1);
         assertCell(notificationGrid, otherTurnsMute, 0, 2);
         assertCell(notificationGrid, otherTurnsSoundControl, 1, 2);
+        assertCell(notificationGrid, pingMute, 0, 3);
+        assertCell(notificationGrid, pingSoundControl, 1, 3);
+        assertCell(notificationGrid, soundPrompt, 0, 4);
           assertAudioFileControl(chatSoundControl, chatSoundFile, "btnChatSoundChooser",
             "CommonSettingsDialog.soundMuteChat.chooser.title");
           assertAudioFileControl(myTurnSoundControl, myTurnSoundFile, "btnMyTurnSoundChooser",
             "CommonSettingsDialog.soundMuteMyTurn.chooser.title");
           assertAudioFileControl(otherTurnsSoundControl, otherTurnsSoundFile, "btnOtherTurnsSoundChooser",
             "CommonSettingsDialog.soundMuteOthersTurn.chooser.title");
+        assertAudioFileControl(pingSoundControl, pingSoundFile, "btnPingSoundChooser",
+              "CommonSettingsDialog.soundMutePing.chooser.title");
 
         assertAtConstrainedStandardAndWideWidths(pane, List.of(volumeGrid, notificationGrid), laidOutPane -> {
             assertEquals(xRelativeTo(volumeGrid, laidOutPane), xRelativeTo(notificationGrid, laidOutPane));
@@ -1444,7 +1449,8 @@ class CommonSettingsDialogTest {
                     List.of(volumeLabel, volumeControl),
                     List.of(chatMute, chatSoundControl),
                     List.of(myTurnMute, myTurnSoundControl),
-                    List.of(otherTurnsMute, otherTurnsSoundControl)));
+                    List.of(otherTurnsMute, otherTurnsSoundControl),
+                    List.of(pingMute, pingSoundControl)));
             GridBagConstraints volumeLabelConstraints =
                   ((GridBagLayout) volumeGrid.getLayout()).getConstraints(volumeLabel);
             int columnGap = xRelativeTo(volumeControl, laidOutPane)
@@ -1632,8 +1638,8 @@ class CommonSettingsDialogTest {
 
     @Test
     void prefersMegaMekUserFilesHelpDocument(@TempDir Path docsDirectory) throws IOException {
-        Path megaMekDocument = createHelpDocument(docsDirectory, "UserDir");
-        createHelpDocument(docsDirectory, "MekHQ");
+        Path megaMekDocument = createHelpDocument(docsDirectory, "Customization/UserDir");
+        createHelpDocument(docsDirectory, "mekhq/customization");
         JButton button = new JButton();
         AtomicReference<URL> openedDocument = new AtomicReference<>();
 
@@ -1646,7 +1652,7 @@ class CommonSettingsDialogTest {
 
     @Test
     void fallsBackToMekHqUserFilesHelpDocument(@TempDir Path docsDirectory) throws IOException {
-        Path mekHqDocument = createHelpDocument(docsDirectory, "MekHQ");
+        Path mekHqDocument = createHelpDocument(docsDirectory, "mekhq/customization");
         JButton button = new JButton();
         AtomicReference<URL> openedDocument = new AtomicReference<>();
 
@@ -1669,8 +1675,8 @@ class CommonSettingsDialogTest {
         assertEquals(unavailableMessage, button.getAccessibleContext().getAccessibleDescription());
     }
 
-    private static Path createHelpDocument(Path docsDirectory, String suiteDirectory) throws IOException {
-        Path document = docsDirectory.resolve(Path.of("Customization", suiteDirectory, "UserDirHelp.html"));
+    private static Path createHelpDocument(Path docsDirectory, String documentDirectory) throws IOException {
+        Path document = docsDirectory.resolve(Path.of(documentDirectory, "UserDirHelp.html"));
         Files.createDirectories(document.getParent());
         return Files.createFile(document);
     }
@@ -1688,6 +1694,42 @@ class CommonSettingsDialogTest {
         CommonSettingsDialog.createSettingsPanel(List.of(row(wideButton), row(nestedPanel)));
 
         assertEquals(nestedWidth, nestedButton.getPreferredSize().width);
+    }
+
+    @Test
+    void sensorPreferenceResetRestoresTheShippedOrder() {
+        DefaultListModel<SensorFamily> scrambled = new DefaultListModel<>();
+        scrambled.addElement(SensorFamily.RADAR);
+        scrambled.addElement(SensorFamily.ESM);
+
+        SettingsButton resetButton = CommonSettingsDialog.createSensorPreferenceResetButton();
+        resetButton.addActionListener(
+              event -> CommonSettingsDialog.loadSensorPreferenceOrder(scrambled, SensorFamily.defaultOrder()));
+        CommonSettingsDialog.createSensorPreferenceGrid(scrambled, resetButton);
+
+        resetButton.doClick();
+
+        assertEquals(SensorFamily.defaultOrder(), Collections.list(scrambled.elements()),
+              "Reset to Default must put the sensor ranking back to the order MegaMek ships with");
+    }
+
+    @Test
+    void everySettingsPageMapsEverySectionItBuilds() {
+        // The page tables in createCenterPane index each panel's groups by hand, so adding a settings group without
+        // adding its section entry throws only when a player opens the dialog. Building the real dialog here turns
+        // that into a test failure instead. (Regression: the sensor preference group shipped unmapped.)
+        //
+        // The dialog needs a real window, which a headless CI runner cannot give it, so this one only runs on a
+        // machine with a display. Every other test in this class builds panels rather than windows and runs anywhere.
+        assumeFalse(GraphicsEnvironment.isHeadless(), "Building the settings dialog needs a display");
+
+        JFrame owner = new JFrame();
+        try {
+            assertDoesNotThrow(() -> new CommonSettingsDialog(owner).dispose(),
+                  "Every settings group must be mapped to exactly one section on its page");
+        } finally {
+            owner.dispose();
+        }
     }
 
     @Test

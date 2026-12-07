@@ -71,7 +71,6 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -92,11 +91,12 @@ import javax.swing.tree.TreeNode;
 import javax.swing.tree.TreePath;
 import javax.swing.tree.TreeSelectionModel;
 
+import jakarta.annotation.Nullable;
 import megamek.MMConstants;
+import megamek.MegaMek;
 import megamek.SuiteConstants;
 import megamek.client.AbstractClient;
 import megamek.client.Client;
-import megamek.client.bot.AIType;
 import megamek.client.bot.BotClient;
 import megamek.client.bot.BotFactory;
 import megamek.client.bot.princess.BehaviorSettings;
@@ -108,11 +108,10 @@ import megamek.client.ui.Messages;
 import megamek.client.ui.buttons.DialogButton;
 import megamek.client.ui.buttons.MMToggleButton;
 import megamek.client.ui.clientGUI.ClientGUI;
-import megamek.client.ui.clientGUI.UnitRecipients;
 import megamek.client.ui.clientGUI.CloseAction;
 import megamek.client.ui.clientGUI.GUIPreferences;
 import megamek.client.ui.clientGUI.IMapSettingsObserver;
-import megamek.MegaMek;
+import megamek.client.ui.clientGUI.UnitRecipients;
 import megamek.client.ui.clientGUI.boardview.BoardView;
 import megamek.client.ui.clientGUI.boardview.RulerDialog;
 import megamek.client.ui.clientGUI.boardview.toolTip.TWBoardViewTooltip;
@@ -133,8 +132,8 @@ import megamek.client.ui.enums.DialogResult;
 import megamek.client.ui.panels.phaseDisplay.AbstractPhaseDisplay;
 import megamek.client.ui.panels.phaseDisplay.lobby.PlayerTable.PlayerTableModel;
 import megamek.client.ui.panels.phaseDisplay.lobby.sorters.*;
-import megamek.client.ui.util.ScalingPopup;
 import megamek.client.ui.preferences.JWindowPreference;
+import megamek.client.ui.util.ScalingPopup;
 import megamek.client.ui.util.UIUtil;
 import megamek.client.ui.util.UIUtil.FixedXPanel;
 import megamek.client.ui.util.UIUtil.FixedYPanel;
@@ -142,12 +141,12 @@ import megamek.client.ui.widget.SkinSpecification;
 import megamek.common.Configuration;
 import megamek.common.Player;
 import megamek.common.TechConstants;
-import megamek.common.annotations.Nullable;
 import megamek.common.autoResolve.converter.MMSetupForces;
 import megamek.common.board.Board;
 import megamek.common.board.BoardDimensions;
 import megamek.common.board.postprocess.TWBoardTransformer;
 import megamek.common.enums.GamePhase;
+import megamek.common.enums.NeuralInterfaceMode;
 import megamek.common.equipment.BombLoadout;
 import megamek.common.event.GameCFREvent;
 import megamek.common.event.GamePhaseChangeEvent;
@@ -331,8 +330,11 @@ public class ChatLounge extends AbstractPhaseDisplay
     private final JButton butCancelSearch = new JButton(Messages.getString("ChatLounge.butCancelSearch"));
 
     private transient MekTableSorter activeSorter;
+    /** Formations in the Sortable View: grouping, the Formation column and their two toggles. */
+    private final transient LobbyFormationDisplay formationDisplay = new LobbyFormationDisplay(this::refreshMekTable);
     private final transient ArrayList<MekTableSorter> unitSorters = new ArrayList<>();
     private final transient ArrayList<MekTableSorter> bvSorters = new ArrayList<>();
+    private final transient ArrayList<MekTableSorter> formationSorters = new ArrayList<>();
 
     /** Shows the C3 manager button only while C3-equipped units are in the lobby. */
     private void updateC3ManagerButton(java.util.List<Entity> allEntities) {
@@ -630,6 +632,7 @@ public class ChatLounge extends AbstractPhaseDisplay
         bvSorters.add(new PlayerBVSorter(clientgui, Sorting.DESCENDING));
         bvSorters.add(new BVSorter(Sorting.ASCENDING));
         bvSorters.add(new BVSorter(Sorting.DESCENDING));
+        formationSorters.addAll(FormationSorter.allFor(clientgui));
         activeSorter = unitSorters.getFirst();
     }
 
@@ -667,11 +670,14 @@ public class ChatLounge extends AbstractPhaseDisplay
             column.setCellRenderer(mekModel.getRenderer());
             setColumnWidth(column);
         }
+        formationDisplay.attachTable(mekTable, () -> activeSorter, formationSorters);
 
         mekForceTreeModel = new MekTreeForceModel(this);
         mekForceTree = new JTree(mekForceTreeModel);
         mekForceTree.setRootVisible(false);
         mekForceTree.setDragEnabled(true);
+        // Onto a row attaches or adds; between two rows of the same list reorders
+        mekForceTree.setDropMode(DropMode.ON_OR_INSERT);
         mekForceTree.setTransferHandler(new MekForceTreeTransferHandler(this, mekForceTreeModel));
         mekForceTree.setCellRenderer(new MekForceTreeRenderer(this));
         mekForceTree.getSelectionModel().setSelectionMode(TreeSelectionModel.DISCONTIGUOUS_TREE_SELECTION);
@@ -821,6 +827,12 @@ public class ChatLounge extends AbstractPhaseDisplay
 
         butCollapse.setEnabled(false);
         butExpand.setEnabled(false);
+        butListView.setToolTipText(Messages.getString("ChatLounge.butSortableView.tooltip"));
+        butForceView.setToolTipText(Messages.getString("ChatLounge.butForceView.tooltip"));
+        butCompact.setToolTipText(Messages.getString("ChatLounge.butCompact.tooltip"));
+        butShowUnitID.setToolTipText(Messages.getString("ChatLounge.butShowUnitID.tooltip"));
+        butCollapse.setToolTipText(Messages.getString("ChatLounge.butCollapse.tooltip"));
+        butExpand.setToolTipText(Messages.getString("ChatLounge.butExpand.tooltip"));
 
         lblGameYear.setAlignmentX(Component.CENTER_ALIGNMENT);
         lblTechLevel.setAlignmentX(Component.CENTER_ALIGNMENT);
@@ -849,6 +861,7 @@ public class ChatLounge extends AbstractPhaseDisplay
         topRight.add(Box.createHorizontalStrut(30));
         topRight.add(butCompact);
         topRight.add(butShowUnitID);
+        formationDisplay.addButtonsTo(topRight);
         topRight.add(Box.createHorizontalStrut(30));
         topRight.add(butCollapse);
         topRight.add(butExpand);
@@ -1540,11 +1553,8 @@ public class ChatLounge extends AbstractPhaseDisplay
         java.util.List<Integer> enIds = getSelectedEntities().stream().map(Entity::getId).toList();
         mekModel.clearData();
         ArrayList<Entity> allEntities = new ArrayList<>(clientgui.getClient().getEntitiesVector());
-        // Whatever the player is sorting by, a train stays together (the choice is applied to the tractor and its
-        // trailers follow it) and a C3 network stays together in hierarchy order - the branch glyphs drawn in
-        // front of members rely on a member sitting directly under its master.
-        allEntities.sort(MekTableSorter.keepingC3NetworksTogether(allEntities,
-              MekTableSorter.keepingCarriedUnitsTogether(activeSorter)));
+        // Trains, C3 networks and, when grouping is on, formations each stay together whatever the sort
+        formationDisplay.sortForTable(allEntities, game().getForces(), activeSorter);
         updateC3ManagerButton(allEntities);
 
         boolean localUnits = false;
@@ -1564,8 +1574,9 @@ public class ChatLounge extends AbstractPhaseDisplay
                 entity.getCrew().clearOptions(PilotOptions.EDGE_ADVANTAGES);
             }
 
-            if (!opts.booleanOption(OptionsConstants.RPG_MANEI_DOMINI)) {
+            if (!NeuralInterfaceMode.from(opts).allowsImplants()) {
                 entity.getCrew().clearOptions(PilotOptions.MD_ADVANTAGES);
+                entity.getCrew().clearOptions(PilotOptions.EI_ADVANTAGES);
             }
 
             if (!opts.booleanOption(OptionsConstants.ADVANCED_STRATOPS_PARTIAL_REPAIRS)) {
@@ -1601,6 +1612,16 @@ public class ChatLounge extends AbstractPhaseDisplay
                 }
             }
         }
+    }
+
+    /** Returns {@code true} when the Sortable View is sorted by the Formation column, which always groups. */
+    boolean isSortingByFormation() {
+        return activeSorter instanceof FormationSorter;
+    }
+
+    /** Returns the formation display, which knows how the Sortable View groups units. */
+    LobbyFormationDisplay formationDisplay() {
+        return formationDisplay;
     }
 
     /** Adjusts the MekTable to compact/normal mode. */
@@ -1923,7 +1944,7 @@ public class ChatLounge extends AbstractPhaseDisplay
 
     public void configPlayer() {
         Client c = getSelectedClient();
-        if (null == c) {
+        if (c == null) {
             return;
         }
 
@@ -2183,14 +2204,18 @@ public class ChatLounge extends AbstractPhaseDisplay
                           Messages.getString("ChatLounge.SelectBotOrPlayer"));
                     return;
                 }
-                ArrayList<Entity> entities = client().getGame().getPlayerEntities(selectedPlayer, false);
+                ArrayList<Entity> entities = unitsInForceTreeOrder(selectedPlayer);
                 for (Entity entity : entities) {
                     entity.setForceString(game().getForces().forceStringFor(entity));
                 }
-                if (ev.getSource().equals(butSaveList)) {
-                    clientgui.saveListFile(entities, selectedPlayer.getName());
-                } else {
-                    clientgui.printList(entities, (JButton) ev.getSource());
+                try {
+                    if (ev.getSource().equals(butSaveList)) {
+                        clientgui.saveListFile(entities, selectedPlayer.getName());
+                    } else {
+                        clientgui.printList(entities, (JButton) ev.getSource());
+                    }
+                } finally {
+                    clearForceStrings(entities);
                 }
 
             } else if (ev.getSource().equals(butAddBot)) {
@@ -2200,7 +2225,7 @@ public class ChatLounge extends AbstractPhaseDisplay
                 removeBot();
 
             } else if (ev.getSource().equals(butShowUnitID)) {
-                PreferenceManager.getClientPreferences().setShowUnitId(butShowUnitID.isSelected());
+                PreferenceManager.getClientPreferences().setLobbyShowUnitId(butShowUnitID.isSelected());
                 mekModel.refreshCells();
                 repaint();
 
@@ -2788,8 +2813,9 @@ public class ChatLounge extends AbstractPhaseDisplay
         // Save lobby state if setting is enabled, player is marking as done, and we haven't saved yet
         if (done && GUIP.getSaveLobbyOnStart() && !lobbySavePerformed) {
             String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss"));
-            String filename = "Lobby_Save_" + timestamp;
+            String filename = LobbyBackupRotation.LOBBY_BACKUP_PREFIX + timestamp;
             String path = "./" + MMConstants.SAVEGAME_DIR;
+            LobbyBackupRotation.pruneBeforeNewBackup(new File(path), GUIP.getLobbyBackupsToKeep());
             client.sendChat(ClientGUI.CG_CHAT_COMMAND_LOCAL_SAVE + " " + filename + " " + path);
             lobbySavePerformed = true;
         }
@@ -2798,6 +2824,36 @@ public class ChatLounge extends AbstractPhaseDisplay
         refreshDoneButton(done);
         for (AbstractClient botClient : clientgui.getLocalBots().values()) {
             botClient.sendDone(done);
+        }
+    }
+
+    /**
+     * Returns the player's units in the order the force tree shows them, so a saved unit list reloads with the forces
+     * and units in the order they were arranged (issue #9290).
+     *
+     * @param player the player whose units are saved or printed
+     *
+     * @return the player's units in force tree order
+     */
+    private ArrayList<Entity> unitsInForceTreeOrder(Player player) {
+        List<Entity> units = game().getPlayerEntities(player, false);
+        ArrayList<Entity> orderedUnits = new ArrayList<>(game().getForces().sortedInTreeOrder(units));
+        LOGGER.debug("[ForceTree] Saving {} units of {} in force tree order", orderedUnits.size(), player.getName());
+        LOGGER.info("[ForceOrder] Saving units of {} with top-level order {}", player.getName(),
+              game().getForces().topLevelOrderDescription(player.getId()));
+        return orderedUnits;
+    }
+
+    /**
+     * Clears the force names stamped onto units for writing a unit list. A stamp left behind takes precedence over
+     * the live force tree the next time the unit is written to a file, so a force renamed since would come back with
+     * its old name (issue #9290).
+     *
+     * @param units the units whose stamps are cleared
+     */
+    private static void clearForceStrings(List<Entity> units) {
+        for (Entity unit : units) {
+            unit.setForceString("");
         }
     }
 
@@ -2855,6 +2911,9 @@ public class ChatLounge extends AbstractPhaseDisplay
         GUIP.removePreferenceChangeListener(this);
         PreferenceManager.getClientPreferences().removePreferenceChangeListener(this);
         MekSummaryCache.getInstance().removeListener(mekSummaryCacheListener);
+        // The map preview is otherwise only disposed when the game starts through the lobby; a scenario, or a window
+        // closed in the lobby, left it holding the whole game window in memory (issue #9789)
+        killPreviewBV();
 
         if (loader != null) {
             loader.cancel(true);
@@ -3640,8 +3699,11 @@ public class ChatLounge extends AbstractPhaseDisplay
 
     @Override
     public void preferenceChange(PreferenceChangeEvent e) {
+        if (formationDisplay.preferenceChanged(e.getName())) {
+            return;
+        }
         switch (e.getName()) {
-            case ClientPreferences.SHOW_UNIT_ID:
+            case ClientPreferences.LOBBY_SHOW_UNIT_ID:
                 setButUnitIDState();
                 mekModel.refreshCells();
                 refreshTree();
@@ -3658,10 +3720,10 @@ public class ChatLounge extends AbstractPhaseDisplay
         }
     }
 
-    /** Silently adapts the state of the "Show IDs" button to the Client preferences. */
+    /** Silently adapts the state of the "Show IDs" button to the lobby preference. */
     private void setButUnitIDState() {
         butShowUnitID.removeActionListener(lobbyListener);
-        butShowUnitID.setSelected(PreferenceManager.getClientPreferences().getShowUnitId());
+        butShowUnitID.setSelected(PreferenceManager.getClientPreferences().getLobbyShowUnitId());
         butShowUnitID.addActionListener(lobbyListener);
     }
 
@@ -3799,6 +3861,8 @@ public class ChatLounge extends AbstractPhaseDisplay
             key = GUIPreferences.LOBBY_MEK_TABLE_PLAYER_WIDTH;
         } else if (column.getModelIndex() == MekTableModel.COL_BV) {
             key = GUIPreferences.LOBBY_MEK_TABLE_BV_WIDTH;
+        } else if (column.getModelIndex() == MekTableModel.COL_FORMATION) {
+            key = GUIPreferences.LOBBY_MEK_TABLE_FORMATION_WIDTH;
         } else {
             return;
         }
@@ -3823,6 +3887,9 @@ public class ChatLounge extends AbstractPhaseDisplay
                     key = GUIPreferences.LOBBY_MEK_TABLE_PLAYER_WIDTH;
                 } else if (column.getModelIndex() == MekTableModel.COL_BV) {
                     key = GUIPreferences.LOBBY_MEK_TABLE_BV_WIDTH;
+                } else if ((column.getModelIndex() == MekTableModel.COL_FORMATION) && (column.getWidth() > 0)) {
+                    // A hidden Formation column has zero width; keep the width it had when shown
+                    key = GUIPreferences.LOBBY_MEK_TABLE_FORMATION_WIDTH;
                 } else {
                     continue;
                 }
@@ -3871,6 +3938,8 @@ public class ChatLounge extends AbstractPhaseDisplay
             sorters = unitSorters;
         } else if (col == MekTableModel.COL_BV) {
             sorters = bvSorters;
+        } else if (col == MekTableModel.COL_FORMATION) {
+            sorters = formationSorters;
         } else {
             return;
         }

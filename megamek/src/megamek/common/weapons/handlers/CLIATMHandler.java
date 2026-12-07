@@ -39,11 +39,11 @@ import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.Vector;
 
+import jakarta.annotation.Nullable;
 import megamek.common.RangeType;
 import megamek.common.Report;
 import megamek.common.ToHitData;
 import megamek.common.actions.WeaponAttackAction;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.board.Coords;
 import megamek.common.compute.Compute;
@@ -81,6 +81,8 @@ public class CLIATMHandler extends ATMHandler {
     @Serial
     private static final long serialVersionUID = 5476183194060709574L;
     boolean isAngelECMAffected;
+    /** IMP warheads of this attack that struck the target rather than its partial cover, a building or terrain */
+    private int impWarheadsStruck = 0;
 
     public CLIATMHandler(ToHitData t, WeaponAttackAction w, Game g, TWGameManager m) throws EntityLoadingException {
         super(t, w, g, m);
@@ -111,8 +113,8 @@ public class CLIATMHandler extends ATMHandler {
 
         if (target.isConventionalInfantry()) {
             toReturn = Compute.directBlowInfantryDamage(
-                  weaponType.getRackSize(), bDirect ? toHit.getMoS() / 3 : 0,
-                  weaponType.getInfantryDamageClass(),
+                  weaponType.getRackSize(), getInfantryDamageClassShift(),
+                  resolveInfantryDamageClass(weaponType.getInfantryDamageClass()),
                   ((Infantry) target).isMechanized(),
                   toHit.getThruBldg() != null, weaponEntity.getId(), calcDmgPerHitReport);
 
@@ -805,17 +807,19 @@ public class CLIATMHandler extends ATMHandler {
             // different
             // ways
             int hits = 1;
-            if (!(target.isAirborne())) {
+            boolean countsWarheads = countsImprovedMagneticPulseWarheads(entityTarget);
+            if (!(target.isAirborne()) || countsWarheads) {
                 hits = calcHits(vPhaseReport);
             }
             int nCluster = calculateNumCluster();
 
             // Now I need to adjust this for attacks on aerospace because they use
             // attack values and different rules
-            if (target.isAirborne() || game.getBoard().isSpace()) {
+            if ((target.isAirborne() || game.getBoard().isSpace()) && !countsWarheads) {
                 // this will work differently for cluster and non-cluster
                 // weapons, and differently for capital fighter/fighter
                 // squadrons
+                attackValue = calcAttackValue();
                 nCluster = calculateNumClusterAero(entityTarget);
                 if (nCluster > 1) {
                     bSalvo = true;
@@ -891,9 +895,9 @@ public class CLIATMHandler extends ATMHandler {
                 vPhaseReport.addElement(report);
             }
 
-            // The IMP effect scales with the total warheads that hit, so capture it before the
-            // damage loop decrements the running count.
-            int impWarheads = Math.max(0, hits - Math.max(0, bldgAbsorbs));
+            // The IMP effect scales with the warheads that strike the target; groups that strike partial cover
+            // do not count, and the warheads a building absorbs don't either (see applyHeatOnStrike)
+            impWarheadsStruck = 0;
 
             // for each cluster of hits, do a chunk of damage
             while (hits > 0) {
@@ -912,7 +916,7 @@ public class CLIATMHandler extends ATMHandler {
                 }
                 // Targeting a building.
                 if (target.getTargetType() == Targetable.TYPE_BUILDING) {
-                    // The building takes the full brunt of the attack.
+                    // The building takes the full brunt of the attack, all its hits as one attack (TW p. 171)
                     nDamage = nDamPerHit * hits;
                     handleBuildingDamage(vPhaseReport, bldg, nDamage,
                           target.getPosition());
@@ -931,6 +935,7 @@ public class CLIATMHandler extends ATMHandler {
             // Apply the IMP effect once, based on the total warheads that hit. Battle armor and
             // conventional infantry have their own rules; IMP has no effect against large craft
             // (DropShip/JumpShip/WarShip/SpaceStation).
+            int impWarheads = impWarheadsStruck;
             if (entityTarget instanceof BattleArmor battleArmor) {
                 // Each warhead disables one trooper through the End Phase of the following turn.
                 boolean wasDisabled = battleArmor.getImprovedMagneticPulseDisabledTroopers() > 0;
@@ -978,6 +983,41 @@ public class CLIATMHandler extends ATMHandler {
         } else {
             return super.handle(phase, vPhaseReport);
         }
+    }
+
+    /**
+     * Each group of IMP warheads that strikes the target counts toward the IMP effects, and brings its heat where it
+     * strikes, judged against the armor there before the group's damage (IO:AE p.61, Core p.201). An IMP missile
+     * inflicts 1 point, so the damage left after buildings and terrain absorbed theirs is the warheads that strike.
+     */
+    @Override
+    protected @Nullable Report applyHeatOnStrike(Entity entityTarget, int damageThatStrikes) {
+        // A group that strikes a covering DropShip instead is not counted against the target
+        if (ammo.getType().getMunitionType().contains(AmmoType.Munitions.M_IATM_IMP) && (entityTarget == target)) {
+            impWarheadsStruck += damageThatStrikes;
+            if (appliesImprovedMagneticPulseMovementInterference(entityTarget)) {
+                entityTarget.addImprovedMagneticPulseHeat(damageThatStrikes, hit);
+            }
+        }
+        return super.applyHeatOnStrike(entityTarget, damageThatStrikes);
+    }
+
+    /**
+     * Whether an IMP attack counts the warheads that strike, even against an airborne or space target. Each IMP missile
+     * inflicts 1 point of damage and the interference effects are counted per 3 missiles that strike, fighters
+     * included (IO p. 67). An iATM fired directly hits with every missile, so the total matches the average damage
+     * TW uses for aerospace attack values. Capital-scale targets and capital-scale attackers keep the attack value
+     * resolution; IMP has no additional effect on large craft.
+     *
+     * @param entityTarget the unit being attacked, may be {@code null}
+     *
+     * @return {@code true} if the attack is resolved by counting IMP warheads
+     */
+    private boolean countsImprovedMagneticPulseWarheads(@Nullable Entity entityTarget) {
+        if (attackingEntity.isCapitalFighter()) {
+            return false;
+        }
+        return (entityTarget == null) || !entityTarget.isCapitalScale();
     }
 
     /**

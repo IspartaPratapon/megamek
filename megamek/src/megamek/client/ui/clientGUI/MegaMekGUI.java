@@ -68,8 +68,8 @@ import javax.swing.SwingUtilities;
 import javax.swing.ToolTipManager;
 import javax.swing.UIManager;
 import javax.swing.filechooser.FileFilter;
-import javax.xml.parsers.DocumentBuilder;
 
+import jakarta.annotation.Nullable;
 import megamek.MMConstants;
 import megamek.MegaMek;
 import megamek.SuiteConstants;
@@ -101,6 +101,7 @@ import megamek.client.ui.dialogs.helpDialogs.HelpDialog;
 import megamek.client.ui.dialogs.helpDialogs.MMReadMeHelpDialog;
 import megamek.client.ui.dialogs.randomArmy.AbstractRandomArmyDialog;
 import megamek.client.ui.dialogs.randomArmy.MMMainMenuRandomArmyDialog;
+import megamek.client.ui.dialogs.releaseNotes.ReleaseNotes;
 import megamek.client.ui.dialogs.scenario.ScenarioChooserDialog;
 import megamek.client.ui.dialogs.unitSelectorDialogs.MainMenuUnitBrowserDialog;
 import megamek.client.ui.enums.DialogResult;
@@ -118,8 +119,8 @@ import megamek.codeUtilities.StringUtility;
 import megamek.common.Configuration;
 import megamek.common.KeyBindParser;
 import megamek.common.Player;
-import megamek.common.annotations.Nullable;
 import megamek.common.compute.Compute;
+import megamek.common.equipment.SensorChoiceHandler;
 import megamek.common.game.Game;
 import megamek.common.game.GameType;
 import megamek.common.game.IGame;
@@ -291,6 +292,7 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         if (show) {
             LicensingDialog.showIfNeeded(frame);
         }
+        ReleaseNotes.rememberRunningVersion();
     }
 
     /**
@@ -321,9 +323,15 @@ public class MegaMekGUI implements IPreferenceChangeListener {
     }
 
     public void createController() {
+        KeyboardFocusManager keyboardFocusManager = KeyboardFocusManager.getCurrentKeyboardFocusManager();
+        // Remove any previously registered controller first. Each call to this method (e.g. once per MekHQ scenario)
+        // otherwise adds another dispatcher to the global KeyboardFocusManager that is never removed, leaking
+        // dispatchers that keep catching key events for games that have already ended. See issue #8888.
+        if (controller != null) {
+            keyboardFocusManager.removeKeyEventDispatcher(controller);
+        }
         controller = new MegaMekController();
         controller.megaMekGUI = this;
-        KeyboardFocusManager keyboardFocusManager = KeyboardFocusManager.getCurrentKeyboardFocusManager();
         keyboardFocusManager.addKeyEventDispatcher(controller);
         KeyBindParser.parseKeyBindings(controller);
     }
@@ -337,7 +345,7 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         if (medalImage == null) {
             return targetMedalWidth; // Skip drawing if medalImage is not initialized
         }
-        VolatileImage image = medalImage.getImage();
+        VolatileImage image = medalImage.getImage(frame.getGraphicsConfiguration());
         if (image.getWidth(null) > 0 && image.getHeight(null) > 0) {
             double medalHeightScalePercent = 0.15; // Medal height as 15% of panel height
             int originalMedalWidth = image.getWidth(null);
@@ -372,7 +380,7 @@ public class MegaMekGUI implements IPreferenceChangeListener {
      */
     private @Nullable Rectangle drawLogo(Graphics2D g2d, int panelWidth, int panelHeight, int targetMedalWidth,
           int padding) {
-        VolatileImage image = logoImage.getImage();
+        VolatileImage image = logoImage.getImage(frame.getGraphicsConfiguration());
         if (image.getWidth(null) > 0 && image.getHeight(null) > 0) {
             double logoWidthScalePercent = 0.25; // Logo width as 25% of panel width
 
@@ -562,6 +570,11 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         frame.pack();
         // center window in screen
         frame.setLocationRelativeTo(null);
+        LOGGER.debug("Main menu built at GUI scale {}: frame {}x{}, splash {}x{}, button {}x{}",
+              GUIPreferences.getInstance().getGUIScale(),
+              frame.getWidth(), frame.getHeight(),
+              splashPanel.getWidth(), splashPanel.getHeight(),
+              hostB.getWidth(), hostB.getHeight());
     }
 
     /**
@@ -1187,10 +1200,8 @@ public class MegaMekGUI implements IPreferenceChangeListener {
                 gzi = is;
             }
 
-            // Using factory get an instance of document builder
-            final DocumentBuilder documentBuilder = MMXMLUtility.newSafeDocumentBuilder();
-            // Parse using builder to get DOM representation of the XML file
-            final Document xmlDocument = documentBuilder.parse(gzi);
+            // Parse to a DOM representation, raising the JAXP entity size limit if a large save exceeds it
+            final Document xmlDocument = MMXMLUtility.parseDocument(gzi);
 
             final Element gameElement = xmlDocument.getDocumentElement();
             gameElement.normalize();
@@ -1256,14 +1267,9 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         }
 
         final Version version = getVersion(n);
-        if (SuiteConstants.VERSION.is(version)) {
-            return true;
-        } else if (version.toString().toLowerCase().contains("nightly") &&
-              (version.getMajor() == SuiteConstants.VERSION.getMajor() &&
-                    version.getMinor() == SuiteConstants.VERSION.getMinor() &&
-                    version.getPatch() == SuiteConstants.VERSION.getPatch())
-              && version.toString().contains(SuiteConstants.VERSION.toString())) {
-            // Nightly version of current development version
+        // Saves load into the same or a later revision of the same release (0.51.01.1 -> 0.51.01.2), but never into
+        // an older revision (0.51.01.2 -> 0.51.01.1) or across releases (0.51.01 -> 0.51.02).
+        if (SuiteConstants.VERSION.canLoadSaveFrom(version)) {
             return true;
         } else {
             LOGGER.errorDialog(Messages.getString("MegaMek.LoadGameAlert.title"),
@@ -1431,6 +1437,8 @@ public class MegaMekGUI implements IPreferenceChangeListener {
             GameOptionsDialog god = new GameOptionsDialog(frame, twGame.getOptions(), false);
             god.update(twGame.getOptions());
             god.setEditable(true);
+            // the options the scenario calls its mission stay as written; the rest are the player's
+            god.lockOptions(scenario.lockedGameOptions());
             god.setVisible(true);
             for (IBasicOption opt : god.getOptions()) {
                 IOption orig = game.getOptions().getOption(opt.getName());
@@ -1650,6 +1658,12 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         } catch (IOException e) {
             LOGGER.error(e, "Error saving custom weapon orders!");
         }
+
+        try {
+            SensorChoiceHandler.saveSensorChoiceFile();
+        } catch (IOException exception) {
+            LOGGER.error(exception, "Error saving custom sensor choices!");
+        }
         System.exit(0);
     }
 
@@ -1812,6 +1826,11 @@ public class MegaMekGUI implements IPreferenceChangeListener {
                 break;
             case GUIPreferences.GUI_SCALE:
                 updateGuiScaling();
+                // The menu's button and splash sizes are fixed when it is built, so rebuild it at the new scale
+                if (frame != null) {
+                    showMainMenu();
+                    frame.repaint();
+                }
                 break;
         }
     }

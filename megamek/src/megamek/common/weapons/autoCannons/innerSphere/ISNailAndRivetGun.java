@@ -70,8 +70,6 @@ public class ISNailAndRivetGun extends NailRivetGunWeapon {
               rulesRef(SourceBookCode.TW, 138)
         );
         techAdvancement.setTechBase(TechBase.ALL)
-              .setIntroLevel(false)
-              .setUnofficial(false)
               .setTechRating(TechRating.C)
               .setAvailability(AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C, AvailabilityValue.C)
               .setISAdvancement(2309, 2310, 2312, DATE_NONE, DATE_NONE)
@@ -82,4 +80,3 @@ public class ISNailAndRivetGun extends NailRivetGunWeapon {
               .setProductionFactions(Faction.FW);
     }
 }
-

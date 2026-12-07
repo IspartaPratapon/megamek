@@ -32,6 +32,7 @@
  */
 package megamek.client.ui.settings;
 
+import static megamek.client.ui.WrapLayout.wordWrap;
 import static megamek.client.ui.util.FontHandler.symbolIcon;
 
 import java.awt.BorderLayout;
@@ -45,16 +46,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Consumer;
-import javax.swing.BorderFactory;
-import javax.swing.JButton;
-import javax.swing.JLabel;
-import javax.swing.JPanel;
-import javax.swing.JScrollPane;
-import javax.swing.JTextField;
-import javax.swing.JTree;
-import javax.swing.ScrollPaneConstants;
-import javax.swing.SwingConstants;
-import javax.swing.UIManager;
+import javax.swing.*;
 import javax.swing.border.Border;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
@@ -63,8 +55,8 @@ import javax.swing.tree.DefaultTreeCellRenderer;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreePath;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.util.UIUtil;
-import megamek.common.annotations.Nullable;
 import megamek.common.ui.FastJScrollPane;
 
 /** Searchable tree navigation for a settings pane. */
@@ -143,7 +135,7 @@ public class SettingsNavigationPanel extends JPanel {
     private void configureFilterField() {
         filterField.setName("txtSettingsFilter");
         filterField.putClientProperty("JTextField.placeholderText", text.filterPlaceholder());
-        filterField.setToolTipText(text.filterTooltip());
+        filterField.setToolTipText(wordWrap(text.filterTooltip()));
         filterField.getDocument().addDocumentListener(new DocumentListener() {
             @Override
             public void insertUpdate(DocumentEvent event) {
@@ -194,7 +186,7 @@ public class SettingsNavigationPanel extends JPanel {
         button.setName(name);
         button.setFocusable(false);
         button.setIcon(symbolIcon(codePoint, iconSize, button.getForeground()));
-        button.setToolTipText(tooltip);
+        button.setToolTipText(tooltip == null ? null : wordWrap(tooltip));
         button.putClientProperty("JButton.buttonType", "toolBarButton");
         button.putClientProperty("JComponent.sizeVariant", "small");
         int side = UIUtil.scaleForGUI(28);

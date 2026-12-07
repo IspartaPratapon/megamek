@@ -34,13 +34,13 @@ package megamek.common.rules;
  */
 
 
-import megamek.common.annotations.Nullable;
+import jakarta.annotation.Nullable;
 import megamek.common.board.Coords;
 import megamek.common.game.Game;
 import megamek.common.moves.MovePath;
 import megamek.common.moves.MoveStep;
-import megamek.common.units.EntityMovementMode;
 import megamek.common.units.Entity;
+import megamek.common.units.EntityMovementMode;
 import megamek.common.units.EntityMovementType;
 import megamek.common.units.Mek;
 
@@ -87,13 +87,13 @@ public abstract class RulesMovement {
     public abstract boolean cumulativeLegDamage(boolean b);
 
     /**
-     * Does 0 MP cause immobile? 
+     * Does 0 MP cause immobile?
      *
      * @param walkMP the walking movement points
      * @return true if 0 MP causes immobile status
      */
     public boolean checkMPZeroCauseImmobile(int walkMP) {
-        return (walkMP == 0); 
+        return (walkMP == 0);
     }
 
     /**
@@ -102,7 +102,7 @@ public abstract class RulesMovement {
      * @param badLegs the number of damaged legs
      * @param walkMP the walking movement points
      * @param runMP the running movement points
-     * @param isQuad is the unit a quad             
+     * @param isQuad is the unit a quad
      * @return the effective running movement points
      */
     public abstract int getMekRunMP(int badLegs, int walkMP, int runMP, boolean isQuad);
@@ -126,7 +126,7 @@ public abstract class RulesMovement {
 
     /**
      * What are the criteria to allow for domino effect changes
-     * 
+     *
      * @param direction The direction the violation is coming from
      * @param entity the entity causing the domino effect
      * @param stepForward potential step forwards
@@ -145,8 +145,8 @@ public abstract class RulesMovement {
 
     /**
      * This is a helper for dominoEffectMovementCriteria. It returns true if you can move in that direction
-     * 
-     * @param direction direction of source of domino 
+     *
+     * @param direction direction of source of domino
      * @param entity entity being displaced
      * @param movePath the movePath of the step
      * @param forwards is it forwards or backwards
@@ -157,7 +157,7 @@ public abstract class RulesMovement {
 
     /**
      * Do we change the accidental fall elevation?
-     * 
+     *
      * @param fallElevation height of the fall
      * @param hitHeight height of the unit hit
      * @return the modified height for damage
@@ -173,11 +173,12 @@ public abstract class RulesMovement {
      * @param src the source hex
      * @param direction the direction that it is coming from
      * @param range how far to displace (used for Dropships)
+     * @param fallerMissed true when placing a faller that missed its target, false when pushing the unit fallen on
      * @return the destination Coords.
      */
     @Nullable
     public abstract Coords getAccidentalFallDisplacement(Game game, int entityId, Coords src, int direction,
-          int range);
+          int range, boolean fallerMissed);
 
     /**
      * When performing a DFA, and we move closer to the target, what elevation is the attacker at?
@@ -186,7 +187,20 @@ public abstract class RulesMovement {
      * @param attackerId entityId of the attacker
      * @param targetId entityId of the defender
      * @param step the movement step as accepted.
+     * @param attackHex the hex next to the target that the attacker is in until the DFA resolves
      * @return int, the elevation above the underlying terrain the attacker should be at
      */
-    public abstract int getDFAElevation(Game game, int attackerId, int targetId, MoveStep step);
+    public abstract int getDFAElevation(Game game, int attackerId, int targetId, MoveStep step, Coords attackHex);
+
+    /**
+     * Shields can reduce the MP to effectively 0
+     *
+     * @param reduceMPbyShield what the shield reduction is
+     * @param baseMP   what the original walk mp was
+     *
+     * @return what the reduction should be
+     */
+    public int reduceMovementWithShields(int reduceMPbyShield, int baseMP) {
+        return reduceMPbyShield;
+    }
 }

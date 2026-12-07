@@ -38,6 +38,7 @@ import java.util.EnumSet;
 import java.util.Enumeration;
 import java.util.Vector;
 
+import jakarta.annotation.Nullable;
 import megamek.MMConstants;
 import megamek.client.ui.Messages;
 import megamek.common.CriticalSlot;
@@ -48,7 +49,6 @@ import megamek.common.RangeType;
 import megamek.common.ToHitData;
 import megamek.common.actions.EntityAction;
 import megamek.common.actions.WeaponAttackAction;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.board.Board;
 import megamek.common.board.Coords;
@@ -56,6 +56,7 @@ import megamek.common.board.CrossBoardAttackHelper;
 import megamek.common.compute.ArtilleryRange;
 import megamek.common.compute.Compute;
 import megamek.common.compute.ComputeArc;
+import megamek.common.compute.VirtualRealityPilotingPod;
 import megamek.common.enums.ChargeLevel;
 import megamek.common.equipment.*;
 import megamek.common.game.Game;
@@ -73,8 +74,10 @@ import megamek.common.weapons.bayWeapons.PulseLaserBayWeapon;
 import megamek.common.weapons.bayWeapons.ScreenLauncherBayWeapon;
 import megamek.common.weapons.capitalWeapons.CapitalMissileWeapon;
 import megamek.common.weapons.gaussRifles.GaussWeapon;
+import megamek.logging.MMLogger;
 
 class ComputeToHitIsImpossible {
+    private static final MMLogger LOGGER = MMLogger.create(ComputeToHitIsImpossible.class);
 
     /**
      * Method that tests each attack to see if it's impossible. If so, a reason string will be returned. A null return
@@ -93,7 +96,7 @@ class ComputeToHitIsImpossible {
      * @param distance              The distance in hexes from attacker to target
      * @param spotter               The spotting entity for indirect fire, if present
      * @param weaponType            The WeaponType of the weapon being used
-     * @param weapon                The Mounted weapon being used
+     * @param weapon                The Mounted weapon being used, or {@code null} when the attack names no mount
      * @param ammoType              The AmmoType being used for this attack
      * @param ammo                  The Mounted ammo being used
      * @param munition              Long indicating the munition type flag being used, if applicable
@@ -116,7 +119,8 @@ class ComputeToHitIsImpossible {
      */
     static String toHitIsImpossible(Game game, Entity weaponEntity, int attackerId, Targetable target, int targetType,
           LosEffects los, ToHitData losMods, ToHitData toHit, int distance, Entity spotter, WeaponType weaponType,
-          WeaponMounted weapon, int weaponId, AmmoType ammoType, AmmoMounted ammo, EnumSet<AmmoType.Munitions> munition,
+          @Nullable WeaponMounted weapon, int weaponId, AmmoType ammoType, AmmoMounted ammo,
+          EnumSet<AmmoType.Munitions> munition,
           boolean isFlakAttack, boolean isArtilleryDirect, boolean isArtilleryFLAK, boolean isArtilleryIndirect,
           boolean isAttackerInfantry, boolean isBearingsOnlyMissile, boolean isCruiseMissile,
           boolean exchangeSwarmTarget, boolean isHoming, boolean isInferno, boolean isIndirect, boolean isStrafing,
@@ -145,6 +149,18 @@ class ComputeToHitIsImpossible {
         }
 
         Entity entityTarget = target instanceof Entity ? (Entity) target : null;
+
+        // An Advanced Building cannot fire on a unit inside one of its own hexes (TO:AR p. 132: its turreted weapons
+        // are rooftop equipment). This comes before the same-building exemption below, which would otherwise treat
+        // the building as a unit standing inside itself.
+        boolean buildingFiringInsideItself = (attacker instanceof AbstractBuildingEntity buildingAttacker)
+              && (entityTarget != null)
+              && buildingAttacker.isInsideThisBuilding(entityTarget);
+        if (buildingFiringInsideItself) {
+            LOGGER.debug("[BuildingFire] {} cannot fire on {}: target is inside the building at {}",
+                  attacker.getShortName(), entityTarget.getShortName(), entityTarget.getPosition());
+            return Messages.getString("WeaponAttackAction.TargetInsideOwnBuilding");
+        }
 
         // If the attacker and target are in the same building & hex, they can
         // always attack each other, TW pg 175.
@@ -218,17 +234,11 @@ class ComputeToHitIsImpossible {
                   && !AmmoType.canDeliverMinefield(ammoType)) {
                 return Messages.getString("WeaponAttackAction.NoMinefields");
             }
-            if (target.getTargetType() == Targetable.TYPE_SATURATION 
-            && !(
-                  weaponType.hasFlag(WeaponType.F_MRM)
-                        && weapon.getLinkedBy() != null
-                        && weapon.getLinkedBy().getType().hasFlag(MiscType.F_APOLLO)
-                        && !(
-                              weapon.getLinkedBy().isDestroyed() || weapon.getLinkedBy().isMissing()
-                                    || weapon.getLinkedBy().isBreached()
-                            )
-                )
-            ) {
+            if ((target.getTargetType() == Targetable.TYPE_SATURATION)
+                  && !((weapon != null)
+                  && (weaponType != null)
+                  && weaponType.hasFlag(WeaponType.F_MRM)
+                  && EquipmentActivation.isGuidanceActive(weapon.getLinkedBy(), MiscType.F_APOLLO))) {
                 return Messages.getString("WeaponAttackAction.NoSaturation");
             }
 
@@ -345,6 +355,16 @@ class ComputeToHitIsImpossible {
             return Messages.getString("WeaponAttackAction.CrewStunned");
         }
 
+        // Advanced building gunners stunned or killed by a critical hit cannot fire (TO:AR p. 118)
+        if (attacker instanceof AbstractBuildingEntity buildingAttacker) {
+            if (buildingAttacker.isStunned()) {
+                return Messages.getString("WeaponAttackAction.CrewStunned");
+            }
+            if ((weapon != null) && buildingAttacker.hasDeadGunners(weapon.getLocation())) {
+                return Messages.getString("WeaponAttackAction.BuildingGunnersKilled");
+            }
+        }
+
         // Vehicles with a single crewman can't shoot and unjam a RAC in the same turn (like meks...)
         if (game.getOptions().booleanOption(OptionsConstants.ADVANCED_TAC_OPS_TANK_CREWS)
               && (attacker instanceof Tank)
@@ -366,6 +386,12 @@ class ComputeToHitIsImpossible {
                     return Messages.getString("WeaponAttackAction.CICDestroyed");
                 }
             }
+        }
+        // A Virtual Reality Piloting Pod under hostile interference is blind, as if its sensors were destroyed
+        // (IO:AE p.63)
+        String vrppBlindedReason = VirtualRealityPilotingPod.getBlindedReason(attacker);
+        if (vrppBlindedReason != null) {
+            return vrppBlindedReason;
         }
         // Are the sensors operational?
         // BattleMek sensors are destroyed after 2 hits, unless they have a
@@ -492,7 +518,7 @@ class ComputeToHitIsImpossible {
         }
 
         // Must target infantry in buildings from the inside.
-        if (targetInBuilding && (entityTarget instanceof Infantry) && (null == los.getThruBldg())) {
+        if (targetInBuilding && (entityTarget instanceof Infantry) && (los.getThruBldg() == null)) {
             return Messages.getString("WeaponAttackAction.CantShootThruBuilding");
         }
 
@@ -624,7 +650,7 @@ class ComputeToHitIsImpossible {
                 }
             }
         }
-        
+
         // Bombast lasers while charging cannot fire
         if ((weapon != null) && (weaponType.hasFlag(WeaponType.F_BOMBAST_LASER) && weapon.getChargeState().equals(ChargeLevel.CHARGING))) {
             return Messages.getString("WeaponAttackAction.BombastImpossible");
@@ -657,6 +683,11 @@ class ComputeToHitIsImpossible {
             return Messages.getString("WeaponAttackAction.AeroCantTAGAndShoot");
         }
 
+        // An airborne unit that used its Recon Camera this turn makes no other attack (TO:AUE p.150)
+        if (ReconCameraRules.forbidsOtherAttacks(attacker)) {
+            return Messages.getString("ReconCamera.noOtherAttacks");
+        }
+
         // Hull Down
 
         // Hull down meks cannot fire any leg weapons
@@ -684,6 +715,11 @@ class ComputeToHitIsImpossible {
               && !ammo.getType().canAeroUse(
               game.getOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_ARTILLERY_MUNITIONS))) {
             return Messages.getString("WeaponAttackAction.InvalidAmmoForFighter");
+        }
+
+        String fuelAirReason = fuelAirAmmoGateReason(attacker, ammoType, usesAmmo);
+        if (fuelAirReason != null) {
+            return fuelAirReason;
         }
 
         // LAMs carrying certain types of bombs that require a weapon have attacks that cannot be used in mek mode
@@ -1154,7 +1190,7 @@ class ComputeToHitIsImpossible {
                 }
                 // ADA is _fired_ by artillery but is just a Flak attack, and so bypasses these
                 // restrictions
-                if (null != ammoType && !ammoType.getMunitionType().contains(AmmoType.Munitions.M_ADA)) {
+                if (ammoType != null && !ammoType.getMunitionType().contains(AmmoType.Munitions.M_ADA)) {
                     // Direct fire artillery cannot be fired at less than 6 hexes,
                     // except at ASFs in the air (TO:AR 6th print, p153.)
                     if (!(target.isAirborne()) && (Compute.effectiveDistance(game, attacker, target) <= 6)) {
@@ -1659,7 +1695,7 @@ class ComputeToHitIsImpossible {
                         // Or split ground-to-air fire across multiple targets
                         if (prevAttack.isGroundToAir(game) &&
                               Compute.isGroundToAir(attacker, target) &&
-                              (null != entityTarget) &&
+                            (entityTarget != null) &&
                               (prevAttack.getTargetId() != entityTarget.getId())) {
                             return Messages.getString("WeaponAttackAction.OneTargetForGta");
                         }
@@ -1943,6 +1979,11 @@ class ComputeToHitIsImpossible {
                 return Messages.getString("WeaponAttackAction.OutOfArc");
             }
 
+            // A jammed weapon gets its own reason so the player can tell a jam from the other not-ready states
+            if ((!evenIfAlreadyFired) && weapon.isJammed()) {
+                return Messages.getString("WeaponAttackAction.WeaponJammed");
+            }
+
             // Weapon operational?
             // TODO move to top for early-out if possible, as this is the most common
             // reason shot is impossible
@@ -1974,6 +2015,27 @@ class ComputeToHitIsImpossible {
      * @return a localized impossibility reason, or {@code null} if the Disposable Weapon rule does not forbid this
      *       attack
      */
+    /**
+     * Airborne units (fighters, airships, VTOLs and anything else in the air) may only employ fuel-air munitions as
+     * bombs (IO:AE 3rd printing, p.159), so they may not fire fuel-air artillery or artillery cannon ammo.
+     *
+     * @param attacker  the attacking unit
+     * @param ammoType  the ammo being fired, if any
+     * @param usesAmmo  whether the weapon is ammo-fed
+     *
+     * @return a localized impossibility reason, or {@code null} if this rule does not forbid the attack
+     */
+    // package-private for regression testing (see ComputeToHitIsImpossibleTest)
+    static @Nullable String fuelAirAmmoGateReason(Entity attacker, @Nullable AmmoType ammoType, boolean usesAmmo) {
+        if (usesAmmo
+              && (ammoType != null)
+              && ammoType.getMunitionType().contains(AmmoType.Munitions.M_FAE)
+              && (attacker.isAirborne() || attacker.isAirborneVTOLorWIGE())) {
+            return Messages.getString("WeaponAttackAction.FuelAirBombsOnly");
+        }
+        return null;
+    }
+
     // package-private for regression testing of the order-independent gating (see ComputeToHitIsImpossibleTest)
     static @Nullable String disposableWeaponGateReason(Game game, Entity attacker, @Nullable WeaponMounted weapon,
           WeaponType weaponType) {

@@ -332,6 +332,15 @@ public class TestAdvancedAerospace extends TestAero {
         return crew;
     }
 
+    /**
+     * Returns the number of required officers of the vessel from total base crew and gunners.
+     * @param vessel The vessel
+     * @return The number of required officers
+     */
+    public static int requiredOfficers(Jumpship vessel) {
+        return (int) Math.ceil((vessel.getNCrew() - vessel.getBayPersonnel()) / 6.0);
+    }
+
     public TestAdvancedAerospace(Jumpship vessel, TestEntityOption option, String fs) {
         super(vessel, option, fs);
 
@@ -401,6 +410,17 @@ public class TestAdvancedAerospace extends TestAero {
     }
 
     public double getWeightSail() {
+        return calculateSailTonnage(vessel);
+    }
+
+    /**
+     * Computes the weight of the jump sail, using the primitive jump sail table for primitive JumpShips (IO:AE p.124).
+     *
+     * @param vessel The ship
+     *
+     * @return The weight of the jump sail in tons, or 0 if the ship has no sail
+     */
+    public static double calculateSailTonnage(Jumpship vessel) {
         if (!vessel.hasSail()) {
             return 0;
         }
@@ -860,12 +880,13 @@ public class TestAdvancedAerospace extends TestAero {
         boolean illegal = false;
         int crewSize = vessel.getNCrew() - vessel.getBayPersonnel();
         int reqCrew = minimumBaseCrew(vessel) + requiredGunners(vessel);
+        int reqOfficers = requiredOfficers(vessel);
         if (crewSize < reqCrew) {
             buffer.append("Requires ").append(reqCrew).append(" crew and only has ").append(crewSize).append("\n");
             illegal = true;
         }
-        if (vessel.getNOfficers() < Math.ceil(reqCrew / 6.0)) {
-            buffer.append("Requires at least ").append((int) Math.ceil(reqCrew / 6.0)).append(" officers\n");
+        if (vessel.getNOfficers() < reqOfficers) {
+            buffer.append("Requires at least ").append(reqOfficers).append(" officers\n");
             illegal = true;
         }
         crewSize += vessel.getNPassenger();
@@ -874,7 +895,7 @@ public class TestAdvancedAerospace extends TestAero {
         int quarters = 0;
         for (Bay bay : vessel.getTransportBays()) {
             Quarters q = Quarters.getQuartersForBay(bay);
-            if (null != q) {
+            if (q != null) {
                 quarters += (int) bay.getCapacity();
             }
         }

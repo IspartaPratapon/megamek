@@ -33,9 +33,9 @@
 
 package megamek.common.equipment;
 
+import jakarta.annotation.Nullable;
 import megamek.common.CriticalSlot;
 import megamek.common.Messages;
-import megamek.common.annotations.Nullable;
 import megamek.common.equipment.enums.MiscTypeFlag;
 import megamek.common.units.Entity;
 import megamek.common.units.Mek;
@@ -101,6 +101,17 @@ public class MiscMounted extends Mounted<MiscType> {
      */
     public boolean isBridgeLayer() {
         return bridgeLayerState != null;
+    }
+
+    @Override
+    public void clearGameState() {
+        super.clearGameState();
+        // Without this, a bridge laid or about to be laid in the last game still counts as placed, at a hex of that
+        // game's map. Damage to the bridge and its deploy mechanism is kept.
+        if (bridgeLayerState != null) {
+            bridgeLayerState.clearPendingDeploy();
+            bridgeLayerState.setDeployed(false);
+        }
     }
 
     public int getBaseDamageAbsorptionRate() {

@@ -35,22 +35,28 @@ package megamek.server.totalWarfare;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import megamek.common.Player;
+import megamek.common.Report;
 import megamek.common.board.Coords;
 import megamek.common.equipment.ICarryable;
 import megamek.common.equipment.ObjectiveMarker;
 import megamek.common.equipment.ObjectiveScoringScheme;
 import megamek.common.equipment.ObjectiveScoringScheme.HoldCounting;
+import megamek.common.equipment.ObjectiveScoringScheme.RaidPayout;
 import megamek.common.game.Game;
 import megamek.common.options.GameOptions;
 import megamek.common.options.OptionsConstants;
@@ -64,6 +70,7 @@ import megamek.server.victory.VictoryPointVictory;
 import megamek.server.victory.VictoryResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 /**
  * Tests the End-Phase objective control algorithm (eligibility exclusions, control radius, strict majority, ties) and
@@ -77,6 +84,7 @@ class ObjectiveResolutionHandlerTest {
     private Game game;
     private GameOptions gameOptions;
     private ObjectiveResolutionHandler handler;
+    private TWGameManager gameManager;
     private Player teamOnePlayer;
     private Player teamTwoPlayer;
     private int nextEntityId = 1;
@@ -84,7 +92,7 @@ class ObjectiveResolutionHandlerTest {
     @BeforeEach
     void setUp() {
         game = mock(Game.class);
-        TWGameManager gameManager = mock(TWGameManager.class);
+        gameManager = mock(TWGameManager.class);
         when(gameManager.getGame()).thenReturn(game);
         handler = new ObjectiveResolutionHandler(gameManager);
 
@@ -100,6 +108,7 @@ class ObjectiveResolutionHandlerTest {
         when(game.getOptions()).thenReturn(gameOptions);
         when(game.getVictoryContext()).thenReturn(new HashMap<>());
         when(game.getCurrentRound()).thenReturn(3);
+        when(game.getRetreatedEntities()).thenReturn(Collections.emptyEnumeration());
     }
 
     private PlacedObjective objectiveAt(Coords position, int controlRadius, Player owner) {
@@ -394,6 +403,130 @@ class ObjectiveResolutionHandlerTest {
         assertEquals(ObjectiveMarker.NO_CONTROLLER, leftObjective.marker().getControllingPlayerId());
     }
 
+    // --- control retention: a point that keeps its holder once the zone empties ---
+
+    @Test
+    void testARetainedPointKeepsScoringForItsHolderAfterTheZoneEmpties() {
+        Coords leftPosition = new Coords(2, 2);
+        Coords rightPosition = new Coords(12, 2);
+        PlacedObjective leftObjective = objectiveAt(leftPosition, 1, teamOnePlayer);
+        PlacedObjective rightObjective = objectiveAt(rightPosition, 1, teamTwoPlayer);
+        // team 1 took the left point earlier and has since moved everyone away to take the right one
+        leftObjective.marker().setController(1, ObjectiveMarker.NO_CONTROLLER);
+        leftObjective.marker().getScoringScheme().setRetainsControlWhenEmpty(true);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(leftPosition, new ArrayList<>(List.of(leftObjective.marker())));
+        groundObjects.put(rightPosition, new ArrayList<>(List.of(rightObjective.marker())));
+        List<Entity> entities = List.of(groundUnit(teamOnePlayer, rightPosition));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getEntitiesVector()).thenReturn(entities);
+
+        handler.resolveObjectives();
+
+        // the empty left point is still team 1's, so team 1 controls both points and scores for all of them
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(2, tracker.getTeamVictoryPoints(1));
+        assertEquals(1, leftObjective.marker().getControllingTeam(),
+              "an empty zone is not a lost one when the point keeps control");
+    }
+
+    @Test
+    void testWithoutRetentionAnEmptyPointGoesNeutralAndStopsScoring() {
+        Coords leftPosition = new Coords(2, 2);
+        Coords rightPosition = new Coords(12, 2);
+        PlacedObjective leftObjective = objectiveAt(leftPosition, 1, teamOnePlayer);
+        PlacedObjective rightObjective = objectiveAt(rightPosition, 1, teamTwoPlayer);
+        leftObjective.marker().setController(1, ObjectiveMarker.NO_CONTROLLER);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(leftPosition, new ArrayList<>(List.of(leftObjective.marker())));
+        groundObjects.put(rightPosition, new ArrayList<>(List.of(rightObjective.marker())));
+        List<Entity> entities = List.of(groundUnit(teamOnePlayer, rightPosition));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getEntitiesVector()).thenReturn(entities);
+
+        handler.resolveObjectives();
+
+        // today's rule: the left point went neutral, so team 1 holds only an enemy point and scores nothing
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(0, tracker.getTeamVictoryPoints(1));
+        assertEquals(ObjectiveMarker.NO_CONTROLLER, leftObjective.marker().getControllingTeam());
+    }
+
+    @Test
+    void testARetainedHoldPointPausesItsCountWhileItsHolderIsAway() {
+        Coords position = new Coords(2, 2);
+        PlacedObjective objective = objectiveAt(position, 1, teamOnePlayer);
+        ObjectiveScoringScheme scheme = ObjectiveScoringScheme.hold(3, ObjectiveScoringScheme.HoldCounting.CONSECUTIVE);
+        scheme.setRetainsControlWhenEmpty(true);
+        objective.marker().setScoringScheme(scheme);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(position, new ArrayList<>(List.of(objective.marker())));
+        List<Entity> onThePoint = List.of(groundUnit(teamOnePlayer, position));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getEntitiesVector()).thenReturn(onThePoint);
+
+        handler.resolveObjectives();
+        assertEquals(1, scheme.getHeldTurns(1, ObjectiveScoringScheme.NO_SIDE), "one turn standing on it");
+
+        // the unit leaves: the point stays team 1's, but keeping is not taking
+        when(game.getEntitiesVector()).thenReturn(List.of());
+        handler.resolveObjectives();
+        handler.resolveObjectives();
+
+        assertEquals(1, objective.marker().getControllingTeam(), "still team 1's point");
+        assertEquals(1, scheme.getHeldTurns(1, ObjectiveScoringScheme.NO_SIDE),
+              "the count neither climbs nor breaks while nobody is there");
+        assertFalse(scheme.isDecided(), "a point cannot be secured from a distance");
+
+        // the unit comes back and the streak resumes where it paused
+        when(game.getEntitiesVector()).thenReturn(onThePoint);
+        handler.resolveObjectives();
+        assertEquals(2, scheme.getHeldTurns(1, ObjectiveScoringScheme.NO_SIDE));
+    }
+
+    @Test
+    void testAContestedTieTakesARetainedPointBackToNeutral() {
+        Coords position = new Coords(2, 2);
+        PlacedObjective objective = objectiveAt(position, 1, teamOnePlayer);
+        objective.marker().setController(1, ObjectiveMarker.NO_CONTROLLER);
+        objective.marker().getScoringScheme().setRetainsControlWhenEmpty(true);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(position, new ArrayList<>(List.of(objective.marker())));
+        // one unit each: the zone is not empty, and nobody has the strict majority
+        List<Entity> entities = List.of(groundUnit(teamOnePlayer, position), groundUnit(teamTwoPlayer, position));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getEntitiesVector()).thenReturn(entities);
+
+        handler.resolveObjectives();
+
+        assertEquals(ObjectiveMarker.NO_CONTROLLER, objective.marker().getControllingTeam(),
+              "keeping control when empty is not keeping it when contested: neither side has it");
+    }
+
+    @Test
+    void testAPointCanStartTheGameHeldAndScoreFromTheFirstEndPhase() {
+        Coords leftPosition = new Coords(2, 2);
+        Coords rightPosition = new Coords(12, 2);
+        PlacedObjective leftObjective = objectiveAt(leftPosition, 1, teamOnePlayer);
+        PlacedObjective rightObjective = objectiveAt(rightPosition, 1, teamTwoPlayer);
+        // set in the Victory Setup phase: team 2 begins in possession of both points
+        leftObjective.marker().setController(2, ObjectiveMarker.NO_CONTROLLER);
+        leftObjective.marker().getScoringScheme().setRetainsControlWhenEmpty(true);
+        rightObjective.marker().setController(2, ObjectiveMarker.NO_CONTROLLER);
+        rightObjective.marker().getScoringScheme().setRetainsControlWhenEmpty(true);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(leftPosition, new ArrayList<>(List.of(leftObjective.marker())));
+        groundObjects.put(rightPosition, new ArrayList<>(List.of(rightObjective.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getEntitiesVector()).thenReturn(List.of());
+
+        handler.resolveObjectives();
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(2, tracker.getTeamVictoryPoints(2), "nobody is on the board yet and team 2 already scores");
+        assertEquals(0, tracker.getTeamVictoryPoints(1));
+    }
+
     @Test
     void testDestroyedObjectiveExcludedFromScoring() {
         // Two objectives; the destructible one dies with its building, leaving only the enemy-owned one under
@@ -465,6 +598,92 @@ class ObjectiveResolutionHandlerTest {
 
         VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
         assertEquals(0, tracker.getTeamVictoryPoints(1));
+    }
+
+    // --- decoys (False objectives) ---
+
+    @Test
+    void testADecoyHoldPointIsExposedInsteadOfSecured() {
+        Coords decoyPosition = new Coords(4, 4);
+        PlacedObjective decoy = objectiveAt(decoyPosition, 0, teamTwoPlayer);
+        decoy.marker().setScoringScheme(ObjectiveScoringScheme.hold(1, HoldCounting.CONSECUTIVE));
+        decoy.marker().setVictoryPointValue(3);
+        decoy.marker().setFalseObjective(true);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(decoyPosition, new ArrayList<>(List.of(decoy.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        List<Entity> entities = List.of(groundUnit(teamOnePlayer, decoyPosition));
+        when(game.getEntitiesVector()).thenReturn(entities);
+
+        handler.resolveObjectives();
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(0, tracker.getTeamVictoryPoints(1), "a decoy never pays");
+        assertFalse(tracker.isPointDecided(), "so sudden death cannot end the game on it");
+        verify(game).removeGroundObject(decoyPosition, decoy.marker());
+        assertTrue(reportIds().contains(VictoryPointVictory.REPORT_DECOY_AT_PAYOUT));
+    }
+
+    @Test
+    void testADecoyThatWouldPayAStandardPointIsExposed() {
+        // Team 1 holds its own point and the enemy decoy. Counting the decoy as an enemy point would pay 1 VP,
+        // so the decoy is exposed and the real score, 0, stands
+        Coords friendlyPosition = new Coords(2, 2);
+        Coords decoyPosition = new Coords(4, 2);
+        Coords enemyPosition = new Coords(12, 12);
+        PlacedObjective friendlyObjective = objectiveAt(friendlyPosition, 0, teamOnePlayer);
+        PlacedObjective decoy = objectiveAt(decoyPosition, 0, teamTwoPlayer);
+        decoy.marker().setFalseObjective(true);
+        PlacedObjective enemyObjective = objectiveAt(enemyPosition, 0, teamTwoPlayer);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(friendlyPosition, new ArrayList<>(List.of(friendlyObjective.marker())));
+        groundObjects.put(decoyPosition, new ArrayList<>(List.of(decoy.marker())));
+        groundObjects.put(enemyPosition, new ArrayList<>(List.of(enemyObjective.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        List<Entity> entities = List.of(
+              groundUnit(teamOnePlayer, friendlyPosition),
+              groundUnit(teamOnePlayer, decoyPosition));
+        when(game.getEntitiesVector()).thenReturn(entities);
+
+        handler.resolveObjectives();
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(0, tracker.getTeamVictoryPoints(1));
+        verify(game).removeGroundObject(decoyPosition, decoy.marker());
+    }
+
+    @Test
+    void testADecoyThatOnlyCostsPointsStaysHidden() {
+        // Team 1 holds both real points but not the decoy. As seen, it holds 2 of 3 points and scores 1; the real
+        // count would be all points and 2. The decoy only cost a point, as a real one would, so it stays hidden
+        Coords friendlyPosition = new Coords(2, 2);
+        Coords enemyPosition = new Coords(4, 2);
+        Coords decoyPosition = new Coords(12, 12);
+        PlacedObjective friendlyObjective = objectiveAt(friendlyPosition, 0, teamOnePlayer);
+        PlacedObjective enemyObjective = objectiveAt(enemyPosition, 0, teamTwoPlayer);
+        PlacedObjective decoy = objectiveAt(decoyPosition, 0, teamTwoPlayer);
+        decoy.marker().setFalseObjective(true);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(friendlyPosition, new ArrayList<>(List.of(friendlyObjective.marker())));
+        groundObjects.put(enemyPosition, new ArrayList<>(List.of(enemyObjective.marker())));
+        groundObjects.put(decoyPosition, new ArrayList<>(List.of(decoy.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        List<Entity> entities = List.of(
+              groundUnit(teamOnePlayer, friendlyPosition),
+              groundUnit(teamOnePlayer, enemyPosition));
+        when(game.getEntitiesVector()).thenReturn(entities);
+
+        handler.resolveObjectives();
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(1, tracker.getTeamVictoryPoints(1), "the score a real third point would have allowed");
+        verify(game, never()).removeGroundObject(decoyPosition, decoy.marker());
+    }
+
+    private List<Integer> reportIds() {
+        ArgumentCaptor<Report> reports = ArgumentCaptor.forClass(Report.class);
+        verify(gameManager, atLeastOnce()).addReport(reports.capture());
+        return reports.getAllValues().stream().map(report -> report.messageId).toList();
     }
 
     @Test
@@ -758,5 +977,332 @@ class ObjectiveResolutionHandlerTest {
 
         assertTrue(result.isVictory());
         assertEquals(2, result.getWinningTeam());
+    }
+
+    // --- the Initiative standings (what a player sees before the round is played) ---
+
+    @Test
+    void testStandingsReportEveryPointAndTheRunningTotals() {
+        Coords position = new Coords(2, 2);
+        PlacedObjective objective = objectiveAt(position, 1, teamOnePlayer);
+        objective.marker().setController(1, ObjectiveMarker.NO_CONTROLLER);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(position, new ArrayList<>(List.of(objective.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getPlayersList()).thenReturn(List.of(teamOnePlayer, teamTwoPlayer));
+        VictoryPointTracker.getTracker(game).awardToTeam(1, 2, 0, "scenario starting victory points");
+
+        handler.reportObjectiveStandings();
+
+        ArgumentCaptor<Report> reports = ArgumentCaptor.forClass(Report.class);
+        verify(gameManager, atLeastOnce()).addReport(reports.capture());
+        List<Integer> ids = reports.getAllValues().stream().map(report -> report.messageId).toList();
+        // header, then the totals, then the standings intro, then one line per point
+        assertEquals(7111, ids.get(0), "the block opens with the Victory Conditions header");
+        assertTrue(ids.contains(7149), "the running victory point total is reported before the round");
+        assertTrue(ids.contains(7112), "then the standings intro");
+        assertTrue(ids.contains(7113) || ids.contains(7114), "then a line per point");
+        assertTrue(ids.indexOf(7149) < ids.indexOf(7112), "totals come before the per-point lines");
+        // the per-point line names the holder the same way the totals above it do - by the team's
+        // members, not "Team 1", which tells a player nothing about whose point this is
+        Report standing = reports.getAllValues().stream()
+              .filter(report -> (report.messageId == 7113) || (report.messageId == 7114))
+              .findFirst().orElseThrow();
+        assertTrue(standing.text().contains("Alice"),
+              () -> "the standings line should name the holder, got: " + standing.text());
+        assertFalse(standing.text().contains("Team 1"), "not the team number");
+    }
+
+    @Test
+    void testStandingsNameTheTeamByItsMembersNotItsNumber() {
+        Coords position = new Coords(2, 2);
+        PlacedObjective objective = objectiveAt(position, 1, teamOnePlayer);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(position, new ArrayList<>(List.of(objective.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getPlayersList()).thenReturn(List.of(teamOnePlayer, teamTwoPlayer));
+        VictoryPointTracker.getTracker(game).awardToTeam(1, 2, 0, "scenario starting victory points");
+
+        handler.reportObjectiveStandings();
+
+        ArgumentCaptor<Report> reports = ArgumentCaptor.forClass(Report.class);
+        verify(gameManager, atLeastOnce()).addReport(reports.capture());
+        Report totals = reports.getAllValues().stream()
+              .filter(report -> report.messageId == 7149)
+              .findFirst().orElseThrow();
+        // "Team 1" tells a player nothing about whose points these are
+        assertTrue(totals.text().contains("Alice"), () -> "expected the member's name, got: " + totals.text());
+    }
+
+    @Test
+    void testStandingsSayNothingAboutTotalsWhenNobodyHasScored() {
+        Coords position = new Coords(2, 2);
+        PlacedObjective objective = objectiveAt(position, 1, teamOnePlayer);
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        groundObjects.put(position, new ArrayList<>(List.of(objective.marker())));
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        when(game.getPlayersList()).thenReturn(List.of(teamOnePlayer, teamTwoPlayer));
+
+        handler.reportObjectiveStandings();
+
+        ArgumentCaptor<Report> reports = ArgumentCaptor.forClass(Report.class);
+        verify(gameManager, atLeastOnce()).addReport(reports.capture());
+        assertFalse(reports.getAllValues().stream().anyMatch(report -> report.messageId == 7149),
+              "no totals line when there is nothing to total");
+    }
+
+    // --- carried and destroyed points ---
+
+    @Test
+    void testACarriedObjectiveIsControlledByItsCarrierWhateverSurroundsIt() {
+        ObjectiveMarker flag = new ObjectiveMarker();
+        flag.setName("Flag");
+        flag.setOwnerId(teamTwoPlayer.getId());
+        flag.setScoringScheme(ObjectiveScoringScheme.raid());
+        flag.setMobile(true);
+        Coords carrierHex = new Coords(5, 5);
+        Entity carrier = groundUnit(teamOnePlayer, carrierHex);
+        when(carrier.getDistinctCarriedObjects()).thenReturn(List.of(flag));
+        when(game.getGroundObjects()).thenReturn(new HashMap<>());
+        Entity firstEnemy = groundUnit(teamTwoPlayer, carrierHex);
+        Entity secondEnemy = groundUnit(teamTwoPlayer, carrierHex);
+
+        resolveWith(carrier, firstEnemy, secondEnemy);
+
+        assertEquals(1, flag.getControllingTeam(), "RAW: a Mek carrying an objective controls it");
+    }
+
+    @Test
+    void testADestroyedCapturePointCountsAsCapturedByTheSideAttackingIt() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.capture(3, 1), teamTwoPlayer, position);
+        objective.marker().setVictoryPointValue(2);
+        objective.marker().getScoringScheme().setCaptureProgress(1, ObjectiveScoringScheme.NO_SIDE, 2);
+        objective.marker().setDestroyed(true);
+        playTwoSides();
+
+        resolveWith();
+
+        assertTrue(objective.marker().getScoringScheme().isDecided());
+        assertEquals(1, objective.marker().getScoringScheme().getSecuredTeam());
+        assertEquals(2, VictoryPointTracker.findTracker(game.getVictoryContext()).getTeamVictoryPoints(1));
+        assertTrue(reportIds().contains(ObjectiveResolutionHandler.REPORT_DESTROYED_POINT_TAKEN));
+    }
+
+    @Test
+    void testWreckingYourOwnCapturePointBeforeAnyProgressStillHandsItToTheEnemy() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.capture(3, 1), teamTwoPlayer, position);
+        objective.marker().setDestroyed(true);
+        playTwoSides();
+
+        resolveWith();
+
+        assertEquals(1, objective.marker().getScoringScheme().getSecuredTeam(), "no scorched-earth denial");
+    }
+
+    @Test
+    void testADestroyedDefendPointFallsToTheOnlyEnemyEvenWithNobodyThere() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.defend(3, 1), teamOnePlayer, position);
+        objective.marker().setDestroyed(true);
+        playTwoSides();
+
+        resolveWith();
+
+        assertEquals(2, objective.marker().getScoringScheme().getSecuredTeam());
+        assertEquals(1, VictoryPointTracker.findTracker(game.getVictoryContext()).getTeamVictoryPoints(2));
+    }
+
+    @Test
+    void testADestroyedDefendPointFallsToTheEnemyWithTheMostUnitsInTheZone() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.defend(3, 1), teamOnePlayer, position);
+        objective.marker().setDestroyed(true);
+        Player teamThreePlayer = playThreeSides();
+        Entity raider = groundUnit(teamThreePlayer, position);
+
+        resolveWith(raider);
+
+        assertEquals(3, objective.marker().getScoringScheme().getSecuredTeam());
+    }
+
+    @Test
+    void testWithSeveralEnemiesAndNoLeaderNobodyTakesADestroyedPointYet() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.defend(3, 1), teamOnePlayer, position);
+        objective.marker().setDestroyed(true);
+        playThreeSides();
+
+        resolveWith();
+
+        assertFalse(objective.marker().getScoringScheme().isDecided());
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore());
+    }
+
+    @Test
+    void testADestroyedHoldPointScoresForNobody() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.hold(1, HoldCounting.CONSECUTIVE),
+              teamOnePlayer, position);
+        objective.marker().setDestroyed(true);
+        playTwoSides();
+
+        resolveWith(groundUnit(teamTwoPlayer, position));
+
+        assertFalse(objective.marker().getScoringScheme().isDecided());
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore());
+    }
+
+    @Test
+    void testADestroyedDecoyDefendPointIsExposedAndPaysNobody() {
+        Coords position = new Coords(5, 5);
+        PlacedObjective objective = schemePoint(ObjectiveScoringScheme.defend(3, 1), teamOnePlayer, position);
+        objective.marker().setFalseObjective(true);
+        objective.marker().setDestroyed(true);
+        playTwoSides();
+
+        resolveWith();
+
+        verify(game).removeGroundObject(position, objective.marker());
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore());
+    }
+
+    // --- Objective Raid (Core p.217): each point pays its controller every End Phase ---
+
+    /** Installs Raid points paid every End Phase, worth 1 VP each, as the game's ground objects. */
+    private List<ObjectiveMarker> raidPointsAt(Coords... positions) {
+        Map<Coords, List<ICarryable>> groundObjects = new HashMap<>();
+        List<ObjectiveMarker> raidPoints = new ArrayList<>();
+        for (Coords position : positions) {
+            ObjectiveMarker raidPoint = objectiveAt(position, 0, teamOnePlayer).marker();
+            raidPoint.setScoringScheme(ObjectiveScoringScheme.raid());
+            raidPoint.setVictoryPointValue(1);
+            groundObjects.put(position, new ArrayList<>(List.of(raidPoint)));
+            raidPoints.add(raidPoint);
+        }
+        when(game.getGroundObjects()).thenReturn(groundObjects);
+        return raidPoints;
+    }
+
+    @Test
+    void testEachRaidPointPaysItsControllerEveryEndPhase() {
+        // the Core p.217 example: four crates, team 1 holds three and team 2 one - 3 and 1 VP every turn
+        Coords first = new Coords(2, 2);
+        Coords second = new Coords(6, 2);
+        Coords third = new Coords(10, 2);
+        Coords fourth = new Coords(14, 2);
+        raidPointsAt(first, second, third, fourth);
+        Entity[] holders = { groundUnit(teamOnePlayer, first), groundUnit(teamOnePlayer, second),
+              groundUnit(teamOnePlayer, third), groundUnit(teamTwoPlayer, fourth) };
+
+        resolveWith(holders);
+        resolveWith(holders);
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertEquals(6, tracker.getTeamVictoryPoints(1));
+        assertEquals(2, tracker.getTeamVictoryPoints(2));
+        assertTrue(reportIds().contains(ObjectiveResolutionHandler.REPORT_RAID_POINT_PAID));
+    }
+
+    @Test
+    void testARaidPointNobodyControlsPaysNobody() {
+        Coords position = new Coords(5, 5);
+        raidPointsAt(position);
+
+        resolveWith(groundUnit(teamOnePlayer, position), groundUnit(teamTwoPlayer, position));
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore(), "a tie leaves the point uncontrolled");
+    }
+
+    @Test
+    void testAnUnconfirmedPotentialRaidPointPaysOnlyOnceConfirmed() {
+        Coords position = new Coords(5, 5);
+        ObjectiveMarker candidate = raidPointsAt(position).getFirst();
+        candidate.setPotential(true);
+        Entity holder = groundUnit(teamOnePlayer, position);
+
+        resolveWith(holder);
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore(), "RAW: only confirmed objectives score");
+
+        candidate.setConfirmed(true);
+        resolveWith(holder);
+
+        assertEquals(1, VictoryPointTracker.findTracker(game.getVictoryContext()).getTeamVictoryPoints(1));
+    }
+
+    @Test
+    void testACarriedRaidPointPaysItsCarriersSideEveryEndPhase() {
+        ObjectiveMarker flag = new ObjectiveMarker();
+        flag.setName("Flag");
+        flag.setScoringScheme(ObjectiveScoringScheme.raid());
+        flag.setVictoryPointValue(2);
+        flag.setMobile(true);
+        Entity carrier = groundUnit(teamTwoPlayer, new Coords(5, 5));
+        when(carrier.getDistinctCarriedObjects()).thenReturn(List.of(flag));
+        when(game.getGroundObjects()).thenReturn(new HashMap<>());
+
+        resolveWith(carrier);
+
+        assertEquals(2, VictoryPointTracker.findTracker(game.getVictoryContext()).getTeamVictoryPoints(2));
+    }
+
+    @Test
+    void testARaidPointPaidAtGameEndPaysNothingDuringPlay() {
+        Coords position = new Coords(5, 5);
+        raidPointsAt(position).getFirst().getScoringScheme().setRaidPayout(RaidPayout.AT_GAME_END);
+
+        resolveWith(groundUnit(teamOnePlayer, position));
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore());
+    }
+
+    @Test
+    void testADecoyRaidPointIsExposedInsteadOfPaying() {
+        Coords position = new Coords(5, 5);
+        ObjectiveMarker decoy = raidPointsAt(position).getFirst();
+        decoy.setFalseObjective(true);
+
+        resolveWith(groundUnit(teamOnePlayer, position));
+
+        VictoryPointTracker tracker = VictoryPointTracker.findTracker(game.getVictoryContext());
+        assertTrue((tracker == null) || !tracker.hasAnyScore(), "a decoy never pays");
+        verify(game).removeGroundObject(position, decoy);
+        assertTrue(reportIds().contains(VictoryPointVictory.REPORT_DECOY_AT_PAYOUT));
+    }
+
+    @Test
+    void testACarriedDecoyRaidPointIsTakenFromItsCarrier() {
+        ObjectiveMarker decoy = new ObjectiveMarker();
+        decoy.setName("Flag");
+        decoy.setScoringScheme(ObjectiveScoringScheme.raid());
+        decoy.setMobile(true);
+        decoy.setFalseObjective(true);
+        Entity carrier = groundUnit(teamOnePlayer, new Coords(5, 5));
+        when(carrier.getDistinctCarriedObjects()).thenReturn(List.of(decoy));
+        when(game.getGroundObjects()).thenReturn(new HashMap<>());
+
+        resolveWith(carrier);
+
+        verify(carrier).dropCarriedObject(decoy, false);
+        assertTrue(reportIds().contains(VictoryPointVictory.REPORT_DECOY_AT_PAYOUT));
+    }
+
+    private void playTwoSides() {
+        when(game.getPlayersList()).thenReturn(List.of(teamOnePlayer, teamTwoPlayer));
+    }
+
+    private Player playThreeSides() {
+        Player teamThreePlayer = new Player(2, "Craig");
+        teamThreePlayer.setTeam(3);
+        when(game.getPlayer(2)).thenReturn(teamThreePlayer);
+        when(game.getPlayersList()).thenReturn(List.of(teamOnePlayer, teamTwoPlayer, teamThreePlayer));
+        return teamThreePlayer;
     }
 }

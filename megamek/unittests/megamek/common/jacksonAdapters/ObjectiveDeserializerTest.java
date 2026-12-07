@@ -42,6 +42,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import megamek.common.board.Coords;
+import megamek.common.equipment.ObjectiveScoringScheme;
+import megamek.common.equipment.ObjectiveScoringScheme.HoldCounting;
+import megamek.common.equipment.ObjectiveScoringScheme.RaidPayout;
+import megamek.common.equipment.ObjectiveScoringScheme.SchemePreset;
 import megamek.common.jacksonAdapters.ObjectiveDeserializer.ObjectiveInfo;
 import org.junit.jupiter.api.Test;
 
@@ -60,6 +64,7 @@ class ObjectiveDeserializerTest {
               at: [ 20, 12 ]
               controlRadius: 2
               vp: 3
+              scheme: raid
               variants: [ potential, fragile, mobile ]
               """);
 
@@ -132,6 +137,30 @@ class ObjectiveDeserializerTest {
     }
 
     @Test
+    void testAPotentialScanPointThrows() throws Exception {
+        JsonNode node = parseYaml("""
+              name: Relay
+              at: [ 3, 4 ]
+              scheme: scan
+              variants: [ potential ]
+              """);
+
+        assertThrows(IllegalArgumentException.class, () -> ObjectiveDeserializer.parse(node));
+    }
+
+    @Test
+    void testAMobilePointThatIsNotARaidPointThrows() throws Exception {
+        JsonNode node = parseYaml("""
+              name: Supply Crate
+              at: [ 3, 4 ]
+              scheme: hold
+              variants: [ mobile ]
+              """);
+
+        assertThrows(IllegalArgumentException.class, () -> ObjectiveDeserializer.parse(node));
+    }
+
+    @Test
     void testFalseVariant() throws Exception {
         JsonNode node = parseYaml("""
               name: Decoy
@@ -171,5 +200,174 @@ class ObjectiveDeserializerTest {
               """);
 
         assertThrows(IllegalArgumentException.class, () -> ObjectiveDeserializer.parse(node));
+    }
+
+    // --- Scoring scheme parsing (part 4: scenarios define the mission) ---
+
+    @Test
+    void testObjectiveWithoutASchemeKeepsStandard() throws Exception {
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Crossroads
+              at: [ 4, 4 ]
+              """));
+        assertEquals(SchemePreset.STANDARD, info.marker().getScoringScheme().getPreset());
+    }
+
+    @Test
+    void testHoldSchemeParsesTurnsAndCounting() throws Exception {
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Relay Station
+              at: [ 4, 4 ]
+              scheme: hold
+              turns: 5
+              counting: cumulative
+              """));
+        ObjectiveScoringScheme scheme = info.marker().getScoringScheme();
+        assertEquals(SchemePreset.HOLD, scheme.getPreset());
+        assertEquals(5, scheme.getThreshold());
+        assertEquals(HoldCounting.CUMULATIVE, scheme.getHoldCounting());
+    }
+
+    @Test
+    void testDefendSchemeParsesGripAndDrain() throws Exception {
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Supply Dump
+              at: [ 4, 4 ]
+              scheme: defend
+              grip: 3
+              drain: 2
+              """));
+        ObjectiveScoringScheme scheme = info.marker().getScoringScheme();
+        assertEquals(SchemePreset.DEFEND, scheme.getPreset());
+        assertEquals(3, scheme.getThreshold());
+        assertEquals(2, scheme.getRatePerTurn());
+    }
+
+    @Test
+    void testCaptureSchemeParsesPointsAndRate() throws Exception {
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Comm Tower
+              at: [ 4, 4 ]
+              scheme: capture
+              points: 4
+              rate: 2
+              """));
+        ObjectiveScoringScheme scheme = info.marker().getScoringScheme();
+        assertEquals(SchemePreset.CAPTURE, scheme.getPreset());
+        assertEquals(4, scheme.getThreshold());
+        assertEquals(2, scheme.getRatePerTurn());
+    }
+
+    @Test
+    void testScanSchemePaysOnExitUnlessTheMissionSaysOtherwise() throws Exception {
+        ObjectiveInfo carried = ObjectiveDeserializer.parse(parseYaml("""
+              name: Research Station
+              at: [ 4, 4 ]
+              scheme: scan
+              """));
+        assertEquals(SchemePreset.SCAN, carried.marker().getScoringScheme().getPreset());
+        assertEquals(ObjectiveScoringScheme.ScanPayout.ON_EXIT, carried.marker().getScoringScheme().getScanPayout(),
+              "the reading must reach home by default");
+
+        ObjectiveInfo untilLost = ObjectiveDeserializer.parse(parseYaml("""
+              name: Research Station
+              at: [ 4, 4 ]
+              scheme: scan
+              payout: scanUntilLost
+              """));
+        assertEquals(ObjectiveScoringScheme.ScanPayout.ON_SCAN_UNTIL_LOST,
+              untilLost.marker().getScoringScheme().getScanPayout());
+
+        ObjectiveInfo immediate = ObjectiveDeserializer.parse(parseYaml("""
+              name: Research Station
+              at: [ 4, 4 ]
+              scheme: scan
+              payout: scan
+              """));
+        assertEquals(ObjectiveScoringScheme.ScanPayout.ON_SCAN, immediate.marker().getScoringScheme().getScanPayout());
+    }
+
+    @Test
+    void testARaidPointPaysEveryEndPhaseUnlessTheScenarioSaysGameEnd() throws Exception {
+        ObjectiveInfo printed = ObjectiveDeserializer.parse(parseYaml("""
+              name: Crate
+              at: [ 4, 4 ]
+              scheme: raid
+              """));
+        ObjectiveInfo everyTurn = ObjectiveDeserializer.parse(parseYaml("""
+              name: Crate
+              at: [ 4, 4 ]
+              scheme: raid
+              payout: everyTurn
+              """));
+        ObjectiveInfo gameEnd = ObjectiveDeserializer.parse(parseYaml("""
+              name: Crate
+              at: [ 4, 4 ]
+              scheme: raid
+              payout: gameEnd
+              """));
+
+        assertEquals(RaidPayout.EVERY_END_PHASE, printed.marker().getScoringScheme().getRaidPayout());
+        assertEquals(RaidPayout.EVERY_END_PHASE, everyTurn.marker().getScoringScheme().getRaidPayout());
+        assertEquals(RaidPayout.AT_GAME_END, gameEnd.marker().getScoringScheme().getRaidPayout());
+    }
+
+    @Test
+    void testAnUnknownRaidPayoutThrows() throws Exception {
+        JsonNode node = parseYaml("""
+              name: Crate
+              at: [ 4, 4 ]
+              scheme: raid
+              payout: exit
+              """);
+
+        assertThrows(IllegalArgumentException.class, () -> ObjectiveDeserializer.parse(node));
+    }
+
+    @Test
+    void testAScanPointCanCarryTheNoteTheScanReveals() throws Exception {
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Research Station
+              at: [ 4, 4 ]
+              scheme: scan
+              reveals: The station is a front for a Word of Blake listening post.
+              """));
+        assertEquals("The station is a front for a Word of Blake listening post.",
+              info.marker().getScanRevealsNote());
+    }
+
+    @Test
+    void testUnknownSchemeIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> ObjectiveDeserializer.parse(parseYaml("""
+              name: Bad Point
+              at: [ 4, 4 ]
+              scheme: conquer
+              """)));
+    }
+
+    @Test
+    void testANullSchemeNumberFallsBackToItsDefault() throws Exception {
+        // a key written with no value is a null node: it is present, but reading it as a number gives 0,
+        // which would secure a Hold point the moment the first End Phase ran
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Relay Station
+              at: [ 4, 4 ]
+              scheme: hold
+              turns:
+              """));
+        assertEquals(1, info.marker().getScoringScheme().getThreshold(),
+              "an empty turns: must fall back to the default, not to zero");
+    }
+
+    @Test
+    void testANullCountingModeFallsBackToConsecutive() throws Exception {
+        ObjectiveInfo info = ObjectiveDeserializer.parse(parseYaml("""
+              name: Relay Station
+              at: [ 4, 4 ]
+              scheme: hold
+              turns: 3
+              counting:
+              """));
+        assertEquals(HoldCounting.CONSECUTIVE, info.marker().getScoringScheme().getHoldCounting());
     }
 }

@@ -33,11 +33,29 @@ package megamek.common.rules.core;
  * affiliated with Microsoft.
  */
 
-import megamek.common.rules.RulesManager;
-import megamek.common.rules.RulesTarget;
+import java.util.Set;
+
+import megamek.common.options.OptionsConstants;
 import megamek.common.rules.*;
 
 public class CoreRulesManager implements RulesManager {
+    /**
+     * Game options the Core Rules ignore: the Core rules classes give the same result whether each is on or off, so the
+     * Game Options dialog makes them read-only under Core. An option the Core rules classes read, such as Tactical
+     * Operations Expanded Backward Movement for vehicles, must not be listed here, or a value set under Total Warfare
+     * (or sent by MekHQ) would apply under Core with no way to change it.
+     */
+    public static final Set<String> IGNORED_GAME_OPTIONS = Set.of(
+          OptionsConstants.BASE_FLAMER_HEAT,
+          OptionsConstants.ADVANCED_COMBAT_TAC_OPS_AMS,
+          OptionsConstants.ADVANCED_COMBAT_TAC_OPS_CHARGE_DAMAGE,
+          OptionsConstants.ADVANCED_COMBAT_TAC_OPS_RETRACTABLE_BLADES,
+          OptionsConstants.ADVANCED_COMBAT_UNJAM_UAC,
+          OptionsConstants.INIT_FRONT_LOAD_INITIATIVE,
+          OptionsConstants.ADVANCED_MINEFIELDS,
+          OptionsConstants.ADVANCED_ALTERNATE_MASC,
+          OptionsConstants.ADVANCED_ALTERNATE_MASC_ENHANCED);
+
     private CoreRulesTarget coreRulesTarget = new CoreRulesTarget();
     private CoreRulesAmmo coreRulesAmmo = new CoreRulesAmmo();
     private CoreRulesC3 coreRulesC3 = new CoreRulesC3();
@@ -53,6 +71,7 @@ public class CoreRulesManager implements RulesManager {
     private CoreRulesPhysical coreRulesPhysical = new CoreRulesPhysical();
     private CoreRulesPilot coreRulesPilot = new CoreRulesPilot();
     private CoreRulesPSR coreRulesPSR = new CoreRulesPSR();
+    private CoreRulesScanning coreRulesScanning = new CoreRulesScanning();
     private CoreRulesTerrain coreRulesTerrain = new CoreRulesTerrain();
     private CoreRulesUnderwater coreRulesUnderwater = new CoreRulesUnderwater();
     private CoreRulesUnits coreRulesUnits = new CoreRulesUnits();
@@ -147,6 +166,13 @@ public class CoreRulesManager implements RulesManager {
      * Returns the Core Rules implementation for Piloting Skill Rolls (PSRs).
      */
     public RulesPSR getRulesPSR() { return coreRulesPSR; }
+
+    /**
+     * {@inheritDoc}
+     * Returns the Core Rules implementation for scanning objectives and units.
+     */
+    @Override
+    public RulesScanning getRulesScanning() { return coreRulesScanning; }
 
     /**
      * {@inheritDoc}

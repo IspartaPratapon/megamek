@@ -41,6 +41,8 @@ import java.util.List;
 import com.fasterxml.jackson.databind.JsonNode;
 import megamek.common.board.Coords;
 import megamek.common.equipment.ObjectiveMarker;
+import megamek.common.equipment.ObjectiveScoringScheme;
+import megamek.common.equipment.ObjectiveScoringScheme.HoldCounting;
 
 /**
  * Parses an objective marker (Standard Missions, Objectives) from a scenario file (V2 YAML format only). Objectives
@@ -54,6 +56,7 @@ import megamek.common.equipment.ObjectiveMarker;
  *     controlRadius: 1
  *   - name: MacGuffin
  *     at: [ 20, 12 ]
+ *     scheme: raid
  *     variants: [ fragile, mobile ]
  * </PRE>
  *
@@ -61,7 +64,8 @@ import megamek.common.equipment.ObjectiveMarker;
  * default 0), {@code vp} (victory point value, default 1), {@code destructible} (objectives are destructible by
  * default per the Objectives rules; set {@code false} when the mission states that objectives cannot be destroyed)
  * and {@code variants} (any of {@code potential}, {@code false}, {@code fragile}, {@code mobile}) are optional.
- * Potential and False Objectives cannot be combined (RAW).
+ * Potential and False Objectives cannot be combined (RAW), a Scan point cannot be Potential and only a Raid point can be
+ * Mobile (see {@link ObjectiveMarker#canBePotential} and {@link ObjectiveMarker#canBeMobile}).
  */
 public final class ObjectiveDeserializer {
 
@@ -73,6 +77,28 @@ public final class ObjectiveDeserializer {
     private static final String VICTORY_POINTS = "vp";
     private static final String DESTRUCTIBLE = "destructible";
     private static final String VARIANTS = "variants";
+    private static final String SCHEME = "scheme";
+    private static final String SCHEME_STANDARD = "standard";
+    private static final String SCHEME_RAID = "raid";
+    private static final String SCHEME_HOLD = "hold";
+    private static final String SCHEME_DEFEND = "defend";
+    private static final String SCHEME_CAPTURE = "capture";
+    private static final String SCHEME_SCAN = "scan";
+    private static final String PAYOUT = "payout";
+    private static final String PAYOUT_ON_SCAN = "scan";
+    private static final String PAYOUT_ON_SCAN_UNTIL_LOST = "scanUntilLost";
+    private static final String PAYOUT_ON_EXIT = "exit";
+    private static final String PAYOUT_EVERY_TURN = "everyTurn";
+    private static final String PAYOUT_GAME_END = "gameEnd";
+    private static final String SCAN_REVEALS = "reveals";
+    private static final String HOLD_TURNS = "turns";
+    private static final String HOLD_COUNTING = "counting";
+    private static final String COUNTING_CUMULATIVE = "cumulative";
+    private static final String COUNTING_CONSECUTIVE = "consecutive";
+    private static final String DEFEND_GRIP = "grip";
+    private static final String DEFEND_DRAIN = "drain";
+    private static final String CAPTURE_POINTS = "points";
+    private static final String CAPTURE_RATE = "rate";
     private static final String VARIANT_POTENTIAL = "potential";
     private static final String VARIANT_FALSE = "false";
     private static final String VARIANT_FRAGILE = "fragile";
@@ -109,13 +135,49 @@ public final class ObjectiveDeserializer {
         if (node.has(DESTRUCTIBLE)) {
             marker.setInvulnerable(!node.get(DESTRUCTIBLE).asBoolean());
         }
-        parseVariants(marker, node);
-        if (marker.isPotential() && marker.isFalseObjective()) {
-            throw new IllegalArgumentException("Objective " + marker.generalName()
-                  + ": Potential Objectives cannot be used in conjunction with False Objectives");
+        parseScheme(marker, node);
+        if (node.hasNonNull(SCAN_REVEALS)) {
+            marker.setScanRevealsNote(node.get(SCAN_REVEALS).asText());
         }
+        parseVariants(marker, node);
+        checkVariantsFitTheScheme(marker);
 
         return new ObjectiveInfo(marker, readPosition(marker, node));
+    }
+
+    /**
+     * @return the objective's {@code payout:} - {@code scan}, {@code scanUntilLost} or {@code exit} - with exit, the
+     *       reading carried home, as the default
+     */
+    private static ObjectiveScoringScheme.ScanPayout parseScanPayout(ObjectiveMarker marker, JsonNode node) {
+        if (!node.hasNonNull(PAYOUT)) {
+            return ObjectiveScoringScheme.ScanPayout.ON_EXIT;
+        }
+        String payout = node.get(PAYOUT).asText();
+        return switch (payout) {
+            case PAYOUT_ON_SCAN -> ObjectiveScoringScheme.ScanPayout.ON_SCAN;
+            case PAYOUT_ON_SCAN_UNTIL_LOST -> ObjectiveScoringScheme.ScanPayout.ON_SCAN_UNTIL_LOST;
+            case PAYOUT_ON_EXIT -> ObjectiveScoringScheme.ScanPayout.ON_EXIT;
+            default -> throw new IllegalArgumentException("Unknown scan payout " + payout + " for objective "
+                  + marker.generalName() + " - use scan, scanUntilLost or exit");
+        };
+    }
+
+    /**
+     * @return a Raid objective's {@code payout:} - {@code everyTurn} or {@code gameEnd} - with every turn, the
+     *       printed rule, as the default
+     */
+    private static ObjectiveScoringScheme.RaidPayout parseRaidPayout(ObjectiveMarker marker, JsonNode node) {
+        if (!node.hasNonNull(PAYOUT)) {
+            return ObjectiveScoringScheme.RaidPayout.EVERY_END_PHASE;
+        }
+        String payout = node.get(PAYOUT).asText();
+        return switch (payout) {
+            case PAYOUT_EVERY_TURN -> ObjectiveScoringScheme.RaidPayout.EVERY_END_PHASE;
+            case PAYOUT_GAME_END -> ObjectiveScoringScheme.RaidPayout.AT_GAME_END;
+            default -> throw new IllegalArgumentException("Unknown Raid payout " + payout + " for objective "
+                  + marker.generalName() + " - use everyTurn or gameEnd");
+        };
     }
 
     private static Coords readPosition(ObjectiveMarker marker, JsonNode node) {
@@ -134,6 +196,74 @@ public final class ObjectiveDeserializer {
         }
         throw new IllegalArgumentException("Objective " + marker.generalName()
               + " requires a position (at: or x:/y:)");
+    }
+
+    /**
+     * Rejects a combination of variants, or of a variant and the scoring scheme, that the rules forbid. The editor and
+     * the server apply the same rules from {@link ObjectiveMarker}, so a scenario cannot set up a point that could not
+     * be made in Victory Setup.
+     *
+     * @param marker the parsed objective, its scheme and variants already read
+     */
+    private static void checkVariantsFitTheScheme(ObjectiveMarker marker) {
+        if (marker.hasPotentialAndFalseVariants()) {
+            throw new IllegalArgumentException("Objective " + marker.generalName()
+                  + ": Potential Objectives cannot be used in conjunction with False Objectives");
+        }
+        ObjectiveScoringScheme.SchemePreset preset = marker.getScoringScheme().getPreset();
+        if (marker.isPotential() && !ObjectiveMarker.canBePotential(preset)) {
+            throw new IllegalArgumentException("Objective " + marker.generalName()
+                  + ": a Scan point cannot be a Potential Objective - the scan that confirms it also reads it");
+        }
+        if (marker.isMobile() && !ObjectiveMarker.canBeMobile(preset)) {
+            throw new IllegalArgumentException("Objective " + marker.generalName()
+                  + ": only a Raid point can be a Mobile Objective, not a " + preset + " point");
+        }
+    }
+
+    /**
+     * Reads the objective's scoring scheme: {@code scheme:} names the preset ({@code standard}, {@code raid},
+     * {@code hold}, {@code defend} or {@code capture}), and the scheme's numbers use the same names the setup
+     * pane shows - {@code turns:} and {@code counting:} for Hold, {@code grip:} and {@code drain:} for Defend,
+     * {@code points:} and {@code rate:} for Capture, {@code payout:} for Raid and Scan. Without a {@code scheme:} key
+     * the marker keeps the
+     * Standard scheme.
+     *
+     * @throws IllegalArgumentException on an unknown scheme or counting mode
+     */
+    private static void parseScheme(ObjectiveMarker marker, JsonNode node) {
+        if (!node.has(SCHEME)) {
+            return;
+        }
+        String scheme = node.get(SCHEME).asText();
+        marker.setScoringScheme(switch (scheme) {
+            case SCHEME_STANDARD -> ObjectiveScoringScheme.standard();
+            case SCHEME_RAID -> ObjectiveScoringScheme.raid(parseRaidPayout(marker, node));
+            case SCHEME_HOLD -> ObjectiveScoringScheme.hold(
+                  node.hasNonNull(HOLD_TURNS) ? node.get(HOLD_TURNS).asInt() : 1,
+                  parseCounting(marker, node));
+            case SCHEME_DEFEND -> ObjectiveScoringScheme.defend(
+                  node.hasNonNull(DEFEND_GRIP) ? node.get(DEFEND_GRIP).asInt() : 1,
+                  node.hasNonNull(DEFEND_DRAIN) ? node.get(DEFEND_DRAIN).asInt() : 1);
+            case SCHEME_CAPTURE -> ObjectiveScoringScheme.capture(
+                  node.hasNonNull(CAPTURE_POINTS) ? node.get(CAPTURE_POINTS).asInt() : 1,
+                  node.hasNonNull(CAPTURE_RATE) ? node.get(CAPTURE_RATE).asInt() : 1);
+            case SCHEME_SCAN -> ObjectiveScoringScheme.scan(parseScanPayout(marker, node));
+            default -> throw new IllegalArgumentException("Unknown scoring scheme " + scheme
+                  + " for objective " + marker.generalName());
+        });
+    }
+
+    private static HoldCounting parseCounting(ObjectiveMarker marker, JsonNode node) {
+        if (!node.hasNonNull(HOLD_COUNTING)) {
+            return HoldCounting.CONSECUTIVE;
+        }
+        return switch (node.get(HOLD_COUNTING).asText()) {
+            case COUNTING_CONSECUTIVE -> HoldCounting.CONSECUTIVE;
+            case COUNTING_CUMULATIVE -> HoldCounting.CUMULATIVE;
+            default -> throw new IllegalArgumentException("Unknown hold counting mode "
+                  + node.get(HOLD_COUNTING).asText() + " for objective " + marker.generalName());
+        };
     }
 
     private static void parseVariants(ObjectiveMarker marker, JsonNode node) {

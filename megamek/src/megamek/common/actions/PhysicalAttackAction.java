@@ -38,22 +38,18 @@ import static megamek.common.units.QuadVee.CONV_MODE_VEHICLE;
 
 import java.io.Serial;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.Messages;
 import megamek.common.CriticalSlot;
 import megamek.common.Hex;
 import megamek.common.Player;
 import megamek.common.RangeType;
 import megamek.common.ToHitData;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.compute.Compute;
 import megamek.common.game.Game;
 import megamek.common.options.OptionsConstants;
 import megamek.common.rolls.TargetRoll;
-import megamek.common.rules.RulesTarget;
-import megamek.common.rules.RulesUnits;
-import megamek.common.rules.RulesManager;
-
 import megamek.common.rules.totalwarfare.TWRulesManager;
 import megamek.common.units.*;
 
@@ -181,7 +177,7 @@ public class PhysicalAttackAction extends AbstractAttackAction {
         boolean inSameBuilding = Compute.isInSameBuilding(game, ae, target);
         int attackerId = ae.getId();
         int targetId = target.getId();
- 
+
         // Battle Armor targets are hard for Meks and Tanks to hit.
         if (target instanceof BattleArmor) {
             toHit.addModifier(1, "battle armor target");
@@ -255,7 +251,7 @@ public class PhysicalAttackAction extends AbstractAttackAction {
 
         // if we're spotting for indirect fire, add +1
         if (ae.isSpotting() && !ae.getCrew().hasActiveCommandConsole()
-              && game.getTagInfo().stream().noneMatch(inf -> inf.attackerId == ae.getId())) {
+              && !Compute.hasTagged(ae, ae.getSpotTarget(game), game)) {
             toHit.addModifier(+1, "attacker is spotting for indirect LRM fire");
         }
 
@@ -293,7 +289,7 @@ public class PhysicalAttackAction extends AbstractAttackAction {
             // water partial cover?
             if ((te.height() > 0) && (te.getElevation() == -1)
                   && (targHex.terrainLevel(Terrains.WATER) == te.height())) {
-                toHit.addModifier(1, "target has partial cover");
+                toHit.addModifier(1, Messages.getString("WeaponAttackAction.AeTargetHasPartialCover"));
             }
 
             // Pilot skills

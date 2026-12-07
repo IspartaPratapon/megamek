@@ -32,17 +32,20 @@ package megamek.common.rules.core;
  * affiliated with Microsoft.
  */
 
-import megamek.common.CriticalSlot;
-import megamek.common.Report;
-import megamek.common.annotations.Nullable;
-import megamek.common.equipment.Mounted;
-import megamek.common.equipment.WeaponMounted;
-import megamek.common.rules.RulesWeapons;
-import megamek.common.units.Entity;
-
 import java.util.Vector;
 
+import jakarta.annotation.Nullable;
+import megamek.common.CriticalSlot;
+import megamek.common.Report;
+import megamek.common.equipment.Mounted;
+import megamek.common.equipment.WeaponMounted;
+import megamek.common.equipment.WeaponType;
+import megamek.common.rules.RulesWeapons;
+import megamek.common.units.Entity;
+import megamek.common.units.Mek;
+
 public class CoreRulesWeapons extends RulesWeapons {
+
     /**
      * {@inheritDoc}
      * RAC unjamming does not limit other actions outside of movement Core p.183
@@ -57,23 +60,43 @@ public class CoreRulesWeapons extends RulesWeapons {
      * ATM cluster size Core p.186
      */
     @Override
-    public int getATMClusterSize() { return 6; }
+    public int getATMClusterSize() {
+        return 6;
+    }
 
     /**
      * {@inheritDoc}
-     * UACs cannot jam Core p.183
+     * Core writes the ultra autocannon, of every kind, without a jam (Core p.183).
      */
     @Override
-    public boolean canUACsJam() { return false; }
+    public boolean canUACsJam() {
+        return false;
+    }
 
     /**
      * {@inheritDoc}
-     * ACs can get hit one time. Core p.183
+     * The first critical hit "applied to an autocannon of any class or variety" does not destroy it, which Core p.183
+     * applies to the standard, LB-X, light, ProtoMek, rotary and ultra autocannons it lists. Capital-scale naval
+     * autocannons are not in Core and keep the Total Warfare critical hit.
      */
     @Override
-    public void setACHit(CriticalSlot cs, Mounted<?> mounted, Vector<Report> reports, int entityId) {
+    public void setACHit(CriticalSlot cs,
+                         Mounted<?> mounted,
+                         Vector<Report> reports,
+                         int entityId) {
+        if (!(mounted.getType() instanceof WeaponType weaponType)
+              || !weaponType.hasFlag(WeaponType.F_AC)
+              || weaponType.isCapital()) {
+            return;
+        }
         if (!mounted.isAutocannonHit()) {
-            cs.setHit(false);
+            // A superheavy Mek can hold a two-slot autocannon in one slot, which then needs "two hits to the same
+            // slot" (Core pp.183, 240)
+            // A unit without critical slots, such as a building, passes none
+            if ((cs != null)
+                  && (!(mounted.getEntity() instanceof Mek) || (mounted.getEntity().occupiedCriticalSlots(mounted) == 1))) {
+                cs.setHit(false);
+            }
             mounted.setHit(false);
             mounted.setAutocannonHit(true);
 
@@ -90,14 +113,18 @@ public class CoreRulesWeapons extends RulesWeapons {
      * ELRMS under minimum do not reduce missiles that hit. Core p.186
      */
     @Override
-    public int getELRMMinimumRackSize(int rackSize) { return rackSize; }
+    public int getELRMMinimumRackSize(int rackSize) {
+        return rackSize;
+    }
 
     /**
      * {@inheritDoc}
      * MRMs have no additional modifier Core p.186
      */
     @Override
-    public int getMRMModifier(int modifier) { return modifier; }
+    public int getMRMModifier(int modifier) {
+        return modifier;
+    }
 
     /**
      * {@inheritDoc}
@@ -116,14 +143,18 @@ public class CoreRulesWeapons extends RulesWeapons {
      * Apollo does not change the to-hit Core p.197
      */
     @Override
-    public int getApolloToHit() { return 0; }
+    public int getApolloToHit() {
+        return 0;
+    }
 
     /**
      * {@inheritDoc}
      * Flamers do heat and damage Core p.183
      */
     @Override
-    public boolean flamerHeatAndDamage(boolean bmmFlamers) { return true; }
+    public boolean flamerHeatAndDamage(boolean bmmFlamers) {
+        return true;
+    }
 
     /**
      * {@inheritDoc}
@@ -131,8 +162,12 @@ public class CoreRulesWeapons extends RulesWeapons {
      */
     @Nullable
     @Override
-    public Report checkPPCCapacitor(int roll, Entity attackingEntity, WeaponMounted
-          weapon) { return null; }
+    public Report checkPPCCapacitor(int roll,
+                                    Entity attackingEntity,
+                                    WeaponMounted
+                                            weapon) {
+        return null;
+    }
 
     /**
      * {@inheritDoc}
@@ -145,19 +180,32 @@ public class CoreRulesWeapons extends RulesWeapons {
 
     /**
      * {@inheritDoc}
-     * HGR does not cause PSRs
+     * Firing a heavy Gauss rifle does not cause a PSR (Core p.184)
      */
     @Override
-    public boolean canHGRTriggerPSR(int mpUsed, int weightClass) {
+    public boolean canHGRTriggerPSR(int mpUsed,
+                                    int weightClass) {
         return false;
     }
 
     /**
      * {@inheritDoc}
-     * Returns True. we have Saturation Mode
+     * The Apollo FCS has a saturation mode (Core p.197)
      */
     @Override
     public boolean getApolloSaturationMode() {
         return true;
+    }
+
+    /**
+     * {@inheritDoc}
+     * Core writes the Thunderbolt launcher without halving damage under minimum range (Core p.187)
+     */
+    @Override
+    public double thunderboltMinimum(final double toReturn,
+                                     final int nRange,
+                                     final int minRange,
+                                     final boolean hotLoaded) {
+        return toReturn;
     }
 }

@@ -39,19 +39,21 @@ import java.awt.Font;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.Window;
-import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.StringJoiner;
 import javax.swing.ToolTipManager;
 import javax.swing.UIManager;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.clientGUI.boardview.BoardView;
 import megamek.client.ui.clientGUI.boardview.LabelDisplayStyle;
 import megamek.client.ui.util.PlayerColour;
-import megamek.common.Configuration;
-import megamek.common.annotations.Nullable;
+import megamek.client.ui.util.UIUtil;
 import megamek.common.enums.WeaponSortOrder;
+import megamek.common.equipment.SensorFamily;
 import megamek.common.preference.IPreferenceStore;
 import megamek.common.preference.PreferenceManager;
 import megamek.common.preference.PreferenceStoreProxy;
@@ -88,6 +90,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String ADVANCED_SHOW_BOT_ARTILLERY_HEATMAP = "AdvancedShowBotArtilleryHeatMap";
     public static final String ADVANCED_NO_SAVE_NAG = "AdvancedNoSaveNag";
     public static final String ADVANCED_SAVE_LOBBY_ON_START = "AdvancedSaveLobbyOnStart";
+    public static final String ADVANCED_LOBBY_BACKUPS_TO_KEEP = "AdvancedLobbyBackupsToKeep";
 
     /* --End advanced settings-- */
     public static final String BOARD_MOVE_DEFAULT_CLIMB_MODE = "BoardMoveDefaultClimbMode";
@@ -164,6 +167,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String PLAYERS_REMAINING_TO_SHOW = "PlayersRemainingToShow";
     public static final String BUTTONS_PER_ROW = "ButtonsPerRow";
     public static final String DOCK_ON_LEFT = "DockOnLeft";
+    public static final String EXPAND_OPTION_SECTIONS = "ExpandOptionSections";
     public static final String DOCK_MULTIPLE_ON_Y_AXIS = "DockMultipleOnYAxis";
     public static final String USE_CAMO_OVERLAY = "UseCamoOverlay";
 
@@ -282,6 +286,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String GAME_SUMMARY_MINIMAP = "GameSummaryMinimap";
     public static final String GIF_GAME_SUMMARY_MINIMAP = "GifGameSummaryMinimap";
     public static final String GIF_GAME_SUMMARY_RECORDING = "GifGameSummaryRecording";
+    public static final String GIF_GAME_SUMMARY_SAVE_DIRECTORY = "GifGameSummarySaveDirectory";
     public static final String SHOW_UNIT_DISPLAY_NAMES_ON_MINIMAP = "ShowUnitDisplayNamesOnMinimap";
     public static final String ENTITY_OWNER_LABEL_COLOR = "EntityOwnerLabelColor";
     public static final String UNIT_LABEL_BORDER = "EntityOwnerLabelColor";
@@ -310,6 +315,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String LOBBY_MEK_TABLE_PILOT_WIDTH = "LobbyMekTablePilotWidth";
     public static final String LOBBY_MEK_TABLE_PLAYER_WIDTH = "LobbyMekTablePlayerWidth";
     public static final String LOBBY_MEK_TABLE_BV_WIDTH = "LobbyMekTableBVWidth";
+    public static final String LOBBY_MEK_TABLE_FORMATION_WIDTH = "LobbyMekTableFormationWidth";
     public static final String MAP_ZOOM_INDEX = "MapZoomIndex";
     public static final String MEK_SELECTOR_INCLUDE_MODEL = "MekSelectorIncludeModel";
     public static final String MEK_SELECTOR_INCLUDE_NAME = "MekSelectorIncludeName";
@@ -388,11 +394,17 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String NAG_FOR_NO_UNJAM_RAC = "NagForNoUnjamRAC";
     public static final String NAG_FOR_PSR = "NagForPSR";
     public static final String NAG_FOR_README = "NagForReadme";
+    /** The suite version last started, which tells when it changed. */
+    public static final String RELEASE_NOTES_VERSION = "ReleaseNotesVersion";
+    /** The suite version started before the last one, where Help &gt; Release Notes starts. */
+    public static final String RELEASE_NOTES_PREVIOUS_VERSION = "ReleaseNotesPreviousVersion";
     public static final String NAG_FOR_SPRINT = "NagForSprint";
     public static final String NAG_FOR_OVERHEAT = "NagForOverHeat";
     public static final String NAG_FOR_LAUNCH_DOORS = "NagForLaunchDoors";
     public static final String NAG_FOR_MECHANICAL_FALL_DAMAGE = "NagForMechanicalFallDamage";
     public static final String NAG_FOR_DOOMED = "NagForDoomed";
+    public static final String NAG_FOR_DOOMED_MOVE = "NagForDoomedMove";
+    public static final String NAG_FOR_AUTO_EJECT = "NagForAutoEject";
     public static final String NAG_FOR_DISHONOR = "NagForDishonor";
     public static final String NAG_FOR_WIGE_LANDING = "NagForWiGELanding";
     public static final String NAG_FOR_ODD_SIZED_BOARD = "NagForOddSizedBoard";
@@ -415,10 +427,13 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String SOUND_BING_FILENAME_CHAT = "SoundBingFilenameChat";
     public static final String SOUND_BING_FILENAME_MY_TURN = "SoundBingFilenameMyTurn";
     public static final String SOUND_BING_FILENAME_OTHERS_TURN = "SoundBingFilenameOthersTurn";
+    public static final String SOUND_BING_FILENAME_PING = "SoundBingFilenamePing";
     public static final String MASTER_VOLUME = "MasterVolume";
     public static final String SOUND_MUTE_CHAT = "SoundMuteChat";
     public static final String SOUND_MUTE_MY_TURN = "SoundMuteMyTurn";
     public static final String SOUND_MUTE_OTHERS_TURN = "SoundMuteOthersTurn";
+    public static final String SOUND_MUTE_PING = "SoundMutePing";
+    public static final String SOUND_PROMPT_SUPPRESS = "SoundPrompt";
     public static final String TOOLTIP_DELAY = "TooltipDelay";
     public static final String TOOLTIP_DISMISS_DELAY = "TooltipDismissDelay";
     public static final String TOOLTIP_DIST_SUPPRESSION = "TooltipDistSuppression";
@@ -453,6 +468,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String SHOW_DAMAGE_DECAL = "ShowDamageDecal";
     public static final String SKIN_FILE = "SkinFile";
     public static final String DEFAULT_WEAPON_SORT_ORDER = "DefaultWeaponSortOrder";
+    public static final String SENSOR_PREFERENCE_ORDER = "SensorPreferenceOrder";
     public static final String UI_THEME = "UITheme";
     public static final String BOARD_EDIT_LOAD_SIZE_HEIGHT = "BoardEditLoadSizeHeight";
     public static final String BOARD_EDIT_LOAD_SIZE_WIDTH = "BoardEditLoadSizeWidth";
@@ -475,6 +491,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
     public static final String SUMMARY_FONT = "SummaryCardFont";
 
     public static final String BOT_COMMANDS_ENABLED = "BotCommandsEnabled";
+    public static final String BOT_COMMANDS_PAUSE_AT_START = "BotCommandsPauseAtStart";
     public static final String BOT_COMMANDS_LOCATION = "BotCommandsLocation";
     public static final String BOT_COMMANDS_POS_X = "BotCommandsPosX";
     public static final String BOT_COMMANDS_POS_Y = "BotCommandsPosY";
@@ -515,6 +532,16 @@ public class GUIPreferences extends PreferenceStoreProxy {
     private static final Color DEFAULT_MEDIUM_YELLOW = new Color(180, 180, 100);
     private static final Color DEFAULT_ORANGE = new Color(248, 140, 0);
     private static final Color DEFAULT_YELLOW = new Color(216, 200, 0);
+
+    // Stock Warning/Caution/Precaution/Ok defaults, and deeper variants that stay readable on a light theme
+    private static final Color DEFAULT_WARNING = DEFAULT_RED;
+    private static final Color DEFAULT_CAUTION = Color.YELLOW;
+    private static final Color DEFAULT_PRECAUTION = Color.ORANGE;
+    private static final Color DEFAULT_OK = DEFAULT_GREEN;
+    private static final Color LIGHT_THEME_WARNING = new Color(0xB71C1C);
+    private static final Color LIGHT_THEME_CAUTION = new Color(0x7A5F00);
+    private static final Color LIGHT_THEME_PRECAUTION = new Color(0xA35200);
+    private static final Color LIGHT_THEME_OK = new Color(0x2E7D32);
     private static final Color DEFAULT_MEDIUM_GREEN = new Color(100, 180, 100);
 
     // Heat Scale
@@ -574,6 +601,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(RULER_DIAGRAM_VISIBLE, true);
         setDefault(ADVANCED_NO_SAVE_NAG, false);
         store.setDefault(ADVANCED_SAVE_LOBBY_ON_START, false);
+        store.setDefault(ADVANCED_LOBBY_BACKUPS_TO_KEEP, 5);
         store.setDefault(ADVANCED_MOVE_STEP_DELAY, 50);
         setDefault(ADVANCED_CHATBOX2_BACKCOLOR, DEFAULT_WHITE);
         store.setDefault(ADVANCED_CHATBOX2_TRANSPARENCY, 50);
@@ -606,10 +634,10 @@ public class GUIPreferences extends PreferenceStoreProxy {
         setDefault(TOAST_REPORT_EVENTS, true);
         setDefault(TOAST_DRIP_SECONDS, 2);
 
-        setDefault(WARNING_COLOR, DEFAULT_RED);
-        setDefault(CAUTION_COLOR, Color.yellow);
-        setDefault(PRECAUTION_COLOR, Color.orange);
-        setDefault(OK_COLOR, DEFAULT_GREEN);
+        setDefault(WARNING_COLOR, DEFAULT_WARNING);
+        setDefault(CAUTION_COLOR, DEFAULT_CAUTION);
+        setDefault(PRECAUTION_COLOR, DEFAULT_PRECAUTION);
+        setDefault(OK_COLOR, DEFAULT_OK);
 
         setDefault(PlayerColour.PLAYER_COLOUR_BLUE, new Color(0x8686BF));
         setDefault(PlayerColour.PLAYER_COLOUR_RED, new Color(0xCC6666));
@@ -690,6 +718,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(BUTTONS_PER_ROW, 12);
 
         setDefault(DOCK_ON_LEFT, true);
+        store.setDefault(EXPAND_OPTION_SECTIONS, true);
         setDefault(DOCK_MULTIPLE_ON_Y_AXIS, true);
         setDefault(USE_CAMO_OVERLAY, true);
 
@@ -728,6 +757,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(BOT_COMMANDS_AUTO_DISPLAY_REPORT_PHASE, 2);
         store.setDefault(BOT_COMMANDS_AUTO_DISPLAY_NON_REPORT_PHASE, 2);
         store.setDefault(BOT_COMMANDS_ENABLED, true);
+        store.setDefault(BOT_COMMANDS_PAUSE_AT_START, true);
         store.setDefault(FORCE_DISPLAY_SIZE_HEIGHT, 500);
         store.setDefault(FORCE_DISPLAY_SIZE_WIDTH, 300);
         store.setDefault(FORCE_DISPLAY_BTN_ID, true);
@@ -825,6 +855,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(LOBBY_MEK_TABLE_PILOT_WIDTH, 80);
         store.setDefault(LOBBY_MEK_TABLE_PLAYER_WIDTH, 50);
         store.setDefault(LOBBY_MEK_TABLE_BV_WIDTH, 50);
+        store.setDefault(LOBBY_MEK_TABLE_FORMATION_WIDTH, 90);
         store.setDefault(MAP_ZOOM_INDEX, 7);
         store.setDefault(MEK_SELECTOR_INCLUDE_MODEL, true);
         store.setDefault(MEK_SELECTOR_INCLUDE_NAME, true);
@@ -916,6 +947,8 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(MOUSE_WHEEL_ZOOM_FLIP, true);
 
         store.setDefault(NAG_FOR_CRUSHING_BUILDINGS, true);
+        store.setDefault(NAG_FOR_DOOMED_MOVE, true);
+        store.setDefault(NAG_FOR_AUTO_EJECT, true);
         store.setDefault(NAG_FOR_MAP_ED_README, true);
         store.setDefault(NAG_FOR_MASC, true);
         store.setDefault(NAG_FOR_NO_ACTION, true);
@@ -949,9 +982,12 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setDefault(SOUND_BING_FILENAME_CHAT, "data/sounds/call.wav");
         store.setDefault(SOUND_BING_FILENAME_MY_TURN, "data/sounds/call.wav");
         store.setDefault(SOUND_BING_FILENAME_OTHERS_TURN, "data/sounds/call.wav");
+        store.setDefault(SOUND_BING_FILENAME_PING, "data/sounds/call.wav");
         store.setDefault(SOUND_MUTE_CHAT, true);
         store.setDefault(SOUND_MUTE_MY_TURN, false);
         store.setDefault(SOUND_MUTE_OTHERS_TURN, true);
+        store.setDefault(SOUND_MUTE_PING, false);
+        store.setDefault(SOUND_PROMPT_SUPPRESS, false);
 
         store.setDefault(TOOLTIP_DELAY, 1000);
         store.setDefault(TOOLTIP_DISMISS_DELAY, -1);
@@ -978,6 +1014,7 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
         store.setDefault(SHOW_UNIT_OVERVIEW, true);
         store.setDefault(DEFAULT_WEAPON_SORT_ORDER, WeaponSortOrder.DEFAULT.name());
+        store.setDefault(SENSOR_PREFERENCE_ORDER, joinSensorPreference(SensorFamily.defaultOrder()));
         store.setDefault(SHOW_DAMAGE_LEVEL, true);
         store.setDefault(SHOW_DAMAGE_DECAL, true);
         store.setDefault(SKIN_FILE, "BW - Default.xml");
@@ -1290,6 +1327,13 @@ public class GUIPreferences extends PreferenceStoreProxy {
      */
     public GifRecordingMode getGifGameSummaryRecording() {
         return GifRecordingMode.parse(store.getString(GIF_GAME_SUMMARY_RECORDING));
+    }
+
+    /**
+     * @return The folder the player last saved a combat-summary GIF to, or an empty string if they never have
+     */
+    public String getGifGameSummarySaveDirectory() {
+        return store.getString(GIF_GAME_SUMMARY_SAVE_DIRECTORY);
     }
 
     /**
@@ -1640,6 +1684,22 @@ public class GUIPreferences extends PreferenceStoreProxy {
         return store.getBoolean(MOUSE_WHEEL_ZOOM_FLIP);
     }
 
+    public boolean getNagForDoomedMove() {
+        return store.getBoolean(NAG_FOR_DOOMED_MOVE);
+    }
+
+    public void setNagForDoomedMove(boolean shouldNag) {
+        store.setValue(NAG_FOR_DOOMED_MOVE, shouldNag);
+    }
+
+    public boolean getNagForAutoEject() {
+        return store.getBoolean(NAG_FOR_AUTO_EJECT);
+    }
+
+    public void setNagForAutoEject(boolean shouldNag) {
+        store.setValue(NAG_FOR_AUTO_EJECT, shouldNag);
+    }
+
     public boolean getNagForCrushingBuildings() {
         return store.getBoolean(NAG_FOR_CRUSHING_BUILDINGS);
     }
@@ -1666,6 +1726,20 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public boolean getNagForReadme() {
         return store.getBoolean(NAG_FOR_README);
+    }
+
+    /**
+     * @return The suite version last started, or an empty string
+     */
+    public String getReleaseNotesVersion() {
+        return store.getString(RELEASE_NOTES_VERSION);
+    }
+
+    /**
+     * @return The suite version started before the last one, or an empty string when unknown
+     */
+    public String getReleaseNotesPreviousVersion() {
+        return store.getString(RELEASE_NOTES_PREVIOUS_VERSION);
     }
 
     public boolean getNagForSprint() {
@@ -1789,6 +1863,14 @@ public class GUIPreferences extends PreferenceStoreProxy {
         return store.getBoolean(SOUND_MUTE_OTHERS_TURN);
     }
 
+    public String getSoundBingFilenamePing() {
+        return store.getString(SOUND_BING_FILENAME_PING);
+    }
+
+    public boolean getSoundMutePing() {
+        return store.getBoolean(SOUND_MUTE_PING);
+    }
+
     public int getTooltipDelay() {
         return store.getInt(TOOLTIP_DELAY);
     }
@@ -1853,6 +1935,41 @@ public class GUIPreferences extends PreferenceStoreProxy {
         return WeaponSortOrder.valueOf(store.getString(DEFAULT_WEAPON_SORT_ORDER));
     }
 
+    /**
+     * Returns the player's sensor families in preference order, most preferred first. A unit deploys using the first
+     * family on this list that it actually carries a sensor for.
+     *
+     * <p>The stored value is tolerated rather than trusted: unknown names left over from an older or newer build are
+     * dropped, duplicates are ignored, and any family the stored list does not mention is appended in
+     * {@link SensorFamily#defaultOrder()} order. The returned list therefore always holds every family exactly
+     * once.</p>
+     *
+     * @return every sensor family, most preferred first
+     */
+    public List<SensorFamily> getSensorPreferenceOrder() {
+        List<SensorFamily> order = new ArrayList<>();
+        for (String familyName : store.getString(SENSOR_PREFERENCE_ORDER).split(",")) {
+            String trimmedName = familyName.trim();
+            if (trimmedName.isEmpty()) {
+                continue;
+            }
+            try {
+                SensorFamily family = SensorFamily.valueOf(trimmedName);
+                if (!order.contains(family)) {
+                    order.add(family);
+                }
+            } catch (IllegalArgumentException ignored) {
+                // A family that no longer exists; the default order below fills the gap
+            }
+        }
+        for (SensorFamily family : SensorFamily.defaultOrder()) {
+            if (!order.contains(family)) {
+                order.add(family);
+            }
+        }
+        return order;
+    }
+
     public String getAsCardFont() {
         return store.getString(AS_CARD_FONT);
     }
@@ -1910,6 +2027,13 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setValue(ADVANCED_SAVE_LOBBY_ON_START, value);
     }
 
+    /**
+     * @return how many lobby backups to keep in the save folder, counting the newest; {@code 0} keeps every backup
+     */
+    public int getLobbyBackupsToKeep() {
+        return store.getInt(ADVANCED_LOBBY_BACKUPS_TO_KEEP);
+    }
+
     public boolean getChatbox2AutoSlideDown() {
         return store.getBoolean(ADVANCED_CHATBOX2_AUTO_SLIDE_DOWN);
     }
@@ -1924,6 +2048,23 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public void setDefaultWeaponSortOrder(final WeaponSortOrder weaponSortOrder) {
         store.setValue(DEFAULT_WEAPON_SORT_ORDER, weaponSortOrder.name());
+    }
+
+    /**
+     * Stores the sensor families in preference order, most preferred first.
+     *
+     * @param sensorPreferenceOrder the families, most preferred first
+     */
+    public void setSensorPreferenceOrder(final List<SensorFamily> sensorPreferenceOrder) {
+        store.setValue(SENSOR_PREFERENCE_ORDER, joinSensorPreference(sensorPreferenceOrder));
+    }
+
+    private static String joinSensorPreference(List<SensorFamily> sensorPreferenceOrder) {
+        StringJoiner joiner = new StringJoiner(",");
+        for (SensorFamily family : sensorPreferenceOrder) {
+            joiner.add(family.name());
+        }
+        return joiner.toString();
     }
 
     public boolean getBoardEdRndStart() {
@@ -2226,6 +2367,10 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public void setGifGameSummaryRecording(GifRecordingMode mode) {
         store.setValue(GIF_GAME_SUMMARY_RECORDING, mode.name());
+    }
+
+    public void setGifGameSummarySaveDirectory(String directory) {
+        store.setValue(GIF_GAME_SUMMARY_SAVE_DIRECTORY, directory);
     }
 
     /**
@@ -2625,6 +2770,14 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setValue(NAG_FOR_README, b);
     }
 
+    public void setReleaseNotesVersion(String version) {
+        store.setValue(RELEASE_NOTES_VERSION, version);
+    }
+
+    public void setReleaseNotesPreviousVersion(String version) {
+        store.setValue(RELEASE_NOTES_PREVIOUS_VERSION, version);
+    }
+
     public void setNagForSprint(boolean b) {
         store.setValue(NAG_FOR_SPRINT, b);
     }
@@ -2735,8 +2888,34 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setValue(SOUND_MUTE_MY_TURN, state);
     }
 
+    /**
+     * Should we prompt for turn sounds?
+     *
+     * @param state enable or disable prompting
+     */
+    public void setSoundPromptSuppress(boolean state) {
+        store.setValue(SOUND_PROMPT_SUPPRESS, state);
+    }
+
+    /**
+     * Are we prompting?
+     *
+     * @return the value of SOUND_PROMPT
+     */
+    public boolean getSoundPromptSuppress() {
+        return store.getBoolean(SOUND_PROMPT_SUPPRESS);
+    }
+
     public void setSoundMuteOthersTurn(boolean state) {
         store.setValue(SOUND_MUTE_OTHERS_TURN, state);
+    }
+
+    public void setSoundBingFilenamePing(String name) {
+        store.setValue(SOUND_BING_FILENAME_PING, name);
+    }
+
+    public void setSoundMutePing(boolean state) {
+        store.setValue(SOUND_MUTE_PING, state);
     }
 
     public void setTooltipDelay(int i) {
@@ -2936,6 +3115,52 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public void setOkColor(Color color) {
         store.setValue(OK_COLOR, getColorString(color));
+    }
+
+    /**
+     * Returns the Warning colour for text drawn on the look-and-feel's own background (dialogs, lobby tables, the
+     * report window). On a light theme the stock colour is swapped for a deeper one. A colour the player has chosen is
+     * returned unchanged. Text on the fixed dark tooltip background or on the board keeps using
+     * {@link #getWarningColor()}.
+     */
+    public Color getWarningColorForTheme() {
+        return getThemedColor(getWarningColor(), DEFAULT_WARNING, LIGHT_THEME_WARNING);
+    }
+
+    /**
+     * Returns the Caution colour for text drawn on the look-and-feel's own background. See
+     * {@link #getWarningColorForTheme()}.
+     */
+    public Color getCautionColorForTheme() {
+        return getThemedColor(getCautionColor(), DEFAULT_CAUTION, LIGHT_THEME_CAUTION);
+    }
+
+    /**
+     * Returns the Precaution colour for text drawn on the look-and-feel's own background. See
+     * {@link #getWarningColorForTheme()}.
+     */
+    public Color getPrecautionColorForTheme() {
+        return getThemedColor(getPrecautionColor(), DEFAULT_PRECAUTION, LIGHT_THEME_PRECAUTION);
+    }
+
+    /**
+     * Returns the Ok colour for text drawn on the look-and-feel's own background. See
+     * {@link #getWarningColorForTheme()}.
+     */
+    public Color getOkColorForTheme() {
+        return getThemedColor(getOkColor(), DEFAULT_OK, LIGHT_THEME_OK);
+    }
+
+    /**
+     * @return the light theme colour when a light theme is active and the stored colour is still the stock default;
+     *       otherwise the stored colour
+     */
+    private static Color getThemedColor(Color stored, Color stockDefault, Color lightThemeDefault) {
+        boolean isStockDefault = (stored.getRGB() & 0xFFFFFF) == (stockDefault.getRGB() & 0xFFFFFF);
+        if (isStockDefault && UIUtil.isLightTheme()) {
+            return lightThemeDefault;
+        }
+        return stored;
     }
 
     public boolean getMoveDefaultClimbMode() {
@@ -3394,6 +3619,10 @@ public class GUIPreferences extends PreferenceStoreProxy {
         return getBoolean(DOCK_ON_LEFT);
     }
 
+    public boolean getExpandOptionSections() {
+        return getBoolean(EXPAND_OPTION_SECTIONS);
+    }
+
     public boolean getDockMultipleOnYAxis() {
         return getBoolean(DOCK_MULTIPLE_ON_Y_AXIS);
     }
@@ -3408,6 +3637,21 @@ public class GUIPreferences extends PreferenceStoreProxy {
 
     public boolean getBotCommandsEnabled() {
         return getBoolean(BOT_COMMANDS_ENABLED);
+    }
+
+    /**
+     * @return {@code true} if a game only bots have units in, watched by a player, starts paused so the player can
+     *       give the bots orders first
+     */
+    public boolean getBotCommandsPauseAtStart() {
+        return getBoolean(BOT_COMMANDS_PAUSE_AT_START);
+    }
+
+    /**
+     * @param state {@code true} to start a watched bots-only game paused
+     */
+    public void setBotCommandsPauseAtStart(boolean state) {
+        store.setValue(BOT_COMMANDS_PAUSE_AT_START, state);
     }
 
     /**
@@ -3703,6 +3947,10 @@ public class GUIPreferences extends PreferenceStoreProxy {
         store.setValue(DOCK_ON_LEFT, state);
     }
 
+    public void setExpandOptionSections(boolean expanded) {
+        store.setValue(EXPAND_OPTION_SECTIONS, expanded);
+    }
+
     public void setDockMultipleOnYAxis(Boolean state) {
         store.setValue(DOCK_MULTIPLE_ON_Y_AXIS, state);
     }
@@ -3903,11 +4151,6 @@ public class GUIPreferences extends PreferenceStoreProxy {
      */
     public static boolean isSupportedLookAndFeel(UIManager.LookAndFeelInfo lookAndFeelInfo) {
         return lookAndFeelInfo.getClassName().toLowerCase().contains("formdev");
-    }
-
-    public File[] getMinimapThemes() {
-        // List all .theme files inside the minimap themes folder
-        return Configuration.minimapThemesDir().listFiles((dir, name) -> name.endsWith(".theme"));
     }
 
     public boolean getDrawFacingArrowsOnMiniMap() {

@@ -48,6 +48,7 @@ import java.util.TreeSet;
 import java.util.stream.Collectors;
 import javax.swing.JOptionPane;
 
+import jakarta.annotation.Nullable;
 import megamek.client.event.BoardViewEvent;
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.ClientGUI;
@@ -65,7 +66,6 @@ import megamek.common.Hex;
 import megamek.common.HexTarget;
 import megamek.common.ToHitData;
 import megamek.common.actions.*;
-import megamek.common.annotations.Nullable;
 import megamek.common.board.Board;
 import megamek.common.board.Coords;
 import megamek.common.compute.Compute;
@@ -78,6 +78,7 @@ import megamek.common.equipment.WeaponMounted;
 import megamek.common.equipment.enums.MiscTypeFlag;
 import megamek.common.event.GamePhaseChangeEvent;
 import megamek.common.event.GameTurnChangeEvent;
+import megamek.common.event.entity.GameEntityChangeEvent;
 import megamek.common.game.Game;
 import megamek.common.game.GameTurn;
 import megamek.common.options.OptionsConstants;
@@ -110,6 +111,12 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
 
     /** When true, the next hex click selects the target for a woods clearing action. */
     private boolean selectingClearWoodsHex = false;
+
+    /**
+     * True once this client has opened the counter grapple turn it holds in a simultaneous physical phase. Stops a turn
+     * change from another player opening the same counter grapple dialog a second time.
+     */
+    private boolean counterGrappleStarted = false;
 
     /**
      * This enumeration lists all the possible ActionCommands that can be carried out during the physical phase. Each
@@ -576,6 +583,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         GameTurn turn = clientgui.getClient().getMyTurn();
         // There's special processing for countering break grapple.
         if (turn instanceof CounterGrappleTurn) {
+            counterGrappleStarted = true;
             disableButtons();
             selectEntity(((CounterGrappleTurn) turn).getEntityNum());
             grapple(true);
@@ -607,8 +615,8 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         // end my turn, then.
         Entity next = game.getNextEntity(game.getTurnIndex());
         if (game.getPhase().isPhysical() &&
-              (null != next) &&
-              (null != currentEntity()) &&
+            (next != null) &&
+            (currentEntity() != null) &&
               (next.getOwnerId() != currentEntity().getOwnerId())) {
             clientgui.maybeShowUnitDisplay();
         }
@@ -657,11 +665,13 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             }
         }
 
-        if (needNagForDishonor() && HonorNagHelper.wouldBeDishonored(game, attacks)) {
+        String dishonorWarning = needNagForDishonor() ? HonorNagHelper.warningFor(game, attacks) : null;
+        if (dishonorWarning != null) {
             // confirm this action
             String title = Messages.getString("HonorNag.title");
-            String body = Messages.getString("HonorNag.message");
+            String body = dishonorWarning;
             if (checkNagForDishonor(title, body)) {
+                takeBackDeclinedAttack();
                 return true;
             }
             // Player accepted; remember it so the rest of this turn isn't re-warned before the bot's report arrives.
@@ -669,6 +679,18 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         }
 
         return currentEntity() == null;
+    }
+
+    /**
+     * Undoes an attack the player declined at the honor warning. Declaring an attack greys out every button before the
+     * warning appears, so the attack is cleared and Done and Next are switched back on; otherwise the player is left
+     * with the attack still queued and nothing to click.
+     */
+    private void takeBackDeclinedAttack() {
+        logger.debug("[HonorNag] Player declined the honor warning; clearing the declared attack");
+        clear();
+        setNextEnabled(true);
+        butDone.setEnabled(true);
     }
 
     @Override
@@ -713,8 +735,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             return;
         }
         final Entity en = currentEntity();
-        final boolean isAptPiloting = (en.getCrew() != null)
-              && en.hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING);
+        final boolean isAptPiloting = en.isUseNaturalAptitudePiloting();
         final boolean canZweihander = (en instanceof BipedMek)
               && ((BipedMek) en).canZweihander()
               && ComputeArc.isInArc(en.getPosition(), en.getSecondaryFacing(), target, en.getForwardArc());
@@ -921,7 +942,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             return;
         }
         final Entity en = currentEntity();
-        final boolean isAptPiloting = (en.getCrew() != null) && en.hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING);
+        final boolean isAptPiloting = en.isUseNaturalAptitudePiloting();
         final boolean isMeleeMaster = (en.getCrew() != null) && en.hasAbility(OptionsConstants.PILOT_MELEE_MASTER);
 
         ToHitData leftLeg = KickAttackAction.toHit(clientgui.getClient().getGame(),
@@ -1000,7 +1021,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.PushDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.PushDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc());
         if (clientgui.doYesNoDialog(title, message)) {
             disableButtons();
@@ -1025,7 +1046,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.TripDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.TripDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc());
         if (clientgui.doYesNoDialog(title, message)) {
             disableButtons();
@@ -1055,14 +1076,14 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.GrappleDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.GrappleDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc());
         if (counter) {
             message = Messages.getString("PhysicalDisplay.CounterGrappleDialog.message",
                   target.getDisplayName(),
                   toHit.getValueAsString(),
                   Compute.oddsAbove(toHit.getValue(),
-                        currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+                        currentEntity().isUseNaturalAptitudePiloting()),
                   toHit.getDesc());
         }
 
@@ -1083,7 +1104,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.BreakGrappleDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.BreakGrappleDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc());
         if (clientgui.doYesNoDialog(title, message)) {
             disableButtons();
@@ -1109,7 +1130,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.BAVibroClawDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.BAVibroClawDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc(),
               currentEntity().getVibroClaws() + toHit.getTableDesc());
 
@@ -1133,7 +1154,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.PheromoneDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.PheromoneDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc());
 
         // Give the user a chance to cancel the attack.
@@ -1157,7 +1178,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.ToxinDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.ToxinDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc(),
               damage);
 
@@ -1193,10 +1214,10 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             int d_right = JumpJetAttackAction.getDamageFor(currentEntity(), JumpJetAttackAction.RIGHT);
             if ((d_left *
                   Compute.oddsAbove(left.getValue(),
-                        currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING))) >
+                        currentEntity().isUseNaturalAptitudePiloting())) >
                   (d_right *
                         Compute.oddsAbove(right.getValue(),
-                              currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)))) {
+                              currentEntity().isUseNaturalAptitudePiloting()))) {
                 toHit = left;
                 leg = JumpJetAttackAction.LEFT;
                 damage = d_left;
@@ -1210,7 +1231,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.JumpJetDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.JumpJetDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc(),
               damage);
         if (clientgui.doYesNoDialog(title, message)) {
@@ -1370,7 +1391,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
      * Club that target!
      */
     public void club(MiscMounted club) {
-        if (null == club) {
+        if (club == null) {
             return;
         }
         if (currentEntity() == null) {
@@ -1378,8 +1399,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         }
         final Entity attacker = currentEntity();
 
-        final boolean isAptPiloting = (attacker.getCrew() != null)
-              && attacker.hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING);
+        final boolean isAptPiloting = attacker.isUseNaturalAptitudePiloting();
         final boolean isMeleeMaster = (attacker.getCrew() != null)
               && attacker.hasAbility(OptionsConstants.PILOT_MELEE_MASTER);
         final boolean canZweihander = (attacker instanceof BipedMek bipedMek)
@@ -1467,7 +1487,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
               target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.ProtoMekAttackDialog.message",
               proto.getValueAsString(),
-              Compute.oddsAbove(proto.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(proto.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               proto.getDesc(),
               ProtoMekPhysicalAttackAction.getDamageFor(currentEntity(), target) + proto.getTableDesc());
         if (clientgui.doYesNoDialog(title, message)) {
@@ -1671,7 +1691,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             left = Messages.getString("PhysicalDisplay.LAHit",
                   toHitLeft.getValueAsString(),
                   Compute.oddsAbove(toHitLeft.getValue(),
-                        currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+                        currentEntity().isUseNaturalAptitudePiloting()),
                   damageLeft);
         }
 
@@ -1682,7 +1702,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             right = Messages.getString("PhysicalDisplay.RAHit",
                   toHitRight.getValueAsString(),
                   Compute.oddsAbove(toHitRight.getValue(),
-                        currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+                        currentEntity().isUseNaturalAptitudePiloting()),
                   damageRight);
         }
 
@@ -1788,7 +1808,7 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         String title = Messages.getString("PhysicalDisplay.TrashDialog.title", target.getDisplayName());
         String message = Messages.getString("PhysicalDisplay.TrashDialog.message",
               toHit.getValueAsString(),
-              Compute.oddsAbove(toHit.getValue(), currentEntity().hasAbility(OptionsConstants.PILOT_APTITUDE_PILOTING)),
+              Compute.oddsAbove(toHit.getValue(), currentEntity().isUseNaturalAptitudePiloting()),
               toHit.getDesc(),
               ThrashAttackAction.getDamageFor(currentEntity()) + toHit.getTableDesc());
 
@@ -2159,8 +2179,34 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
     //
     // GameListener
     //
+    /**
+     * Keeps the shown to-hit in step with the units it is between: a gamemaster edit in the physical phase changes
+     * the number without any action of this player's, and the display would otherwise keep showing the one it
+     * computed when the target was picked.
+     */
     @Override
-    public void gameTurnChange(GameTurnChangeEvent e) {
+    public void gameEntityChange(GameEntityChangeEvent event) {
+        if (isIgnoringEvents() || (target == null) || (event.getEntity() == null)) {
+            return;
+        }
+        int changedId = event.getEntity().getId();
+        boolean isTarget = target.getId() == changedId;
+        boolean isAttacker = currentEntity == changedId;
+        if (isTarget || isAttacker) {
+            updateTarget();
+        }
+    }
+
+    /**
+     * @return {@code true} if this is a simultaneous phase and this client's pending turn is a counter grapple turn
+     */
+    private boolean isCounterGrapplePending() {
+        return game.getPhase().isSimultaneous(game)
+              && (clientgui.getClient().getMyTurn() instanceof CounterGrappleTurn);
+    }
+
+    @Override
+    public void gameTurnChange(GameTurnChangeEvent event) {
         // Are we ignoring events?
         if (isIgnoringEvents()) {
             return;
@@ -2178,8 +2224,8 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
             } else {
                 String playerName;
 
-                if (e.getPlayer() != null) {
-                    playerName = e.getPlayer().getName();
+                if (event.getPlayer() != null) {
+                    playerName = event.getPlayer().getName();
                 } else {
                     playerName = "Unknown";
                 }
@@ -2194,15 +2240,27 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
         // change
         // We want to ignore turns from other players and only listen to events we
         // generated
-        // Except on the first turn
+        // Except on the first turn, and except for a counter grapple turn: the server hands the
+        // grappled unit that turn when the grappler breaks the grapple, so the event comes from
+        // the grappler's player and would otherwise be ignored, leaving the phase waiting forever
+        boolean counterGrapplePending = isCounterGrapplePending();
+        if (!counterGrapplePending) {
+            counterGrappleStarted = false;
+        }
+        boolean startCounterGrapple = counterGrapplePending && !counterGrappleStarted;
+        if (startCounterGrapple) {
+            logger.info("[CounterGrapple] Opening counter grapple turn (turn change from player {})",
+                  event.getPreviousPlayerId());
+        }
         if (game.getPhase().isSimultaneous(game)
-              && (e.getPreviousPlayerId() != clientgui.getClient().getLocalPlayerNumber())
-              && (game.getTurnIndex() != 0)) {
+              && (event.getPreviousPlayerId() != clientgui.getClient().getLocalPlayerNumber())
+              && (game.getTurnIndex() != 0)
+              && !startCounterGrapple) {
             return;
         }
 
         if (clientgui.getClient().isMyTurn()) {
-            if (currentEntity == Entity.NONE) {
+            if (startCounterGrapple || needsUnitSelectedForTurn()) {
                 beginMyTurn();
                 clientgui.bingMyTurn();
             }
@@ -2421,12 +2479,12 @@ public class PhysicalDisplay extends AttackPhaseDisplay {
      * @param attacker Should be the current entity for whom we're building attack data.
      * @param pos      Coords of the hex to check; may not be the same as attacker.getPosition()
      *
-     * @return List of Targetables containing co-located iNarc pods
+     * @return List of Targetables containing co-located iNarc pods; empty when the rules do not allow removing pods
      */
     public static List<Targetable> getINarcPods(Entity attacker, Coords pos) {
         List<Targetable> targets = new ArrayList<>();
         // Add any iNarc pods attached to the entity if the attacker is targeting its own hex
-        if (attacker.getPosition().equals(pos)) {
+        if (attacker.getPosition().equals(pos) && Game.rulesManager.getRulesPhysical().canRemoveINarcPods()) {
             Iterator<INarcPod> pods = attacker.getINarcPodsAttached();
             while (pods.hasNext()) {
                 Targetable choice = pods.next();

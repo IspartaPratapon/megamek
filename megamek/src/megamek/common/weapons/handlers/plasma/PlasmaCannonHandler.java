@@ -47,8 +47,7 @@ import megamek.common.board.Coords;
 import megamek.common.compute.Compute;
 import megamek.common.compute.ComputeSideTable;
 import megamek.common.enums.AimingMode;
-import megamek.common.equipment.ArmorType;
-import megamek.common.equipment.EquipmentType;
+import megamek.common.enums.HitDamageType;
 import megamek.common.game.Game;
 import megamek.common.loaders.EntityLoadingException;
 import megamek.common.rolls.TargetRoll;
@@ -70,7 +69,7 @@ public class PlasmaCannonHandler extends AmmoWeaponHandler {
     public PlasmaCannonHandler(ToHitData toHit, WeaponAttackAction waa, Game g, TWGameManager m)
           throws EntityLoadingException {
         super(toHit, waa, g, m);
-        generalDamageType = HitData.DAMAGE_ENERGY;
+        generalDamageType = HitDamageType.DAMAGE_HEAT;
     }
 
     /**
@@ -196,14 +195,8 @@ public class PlasmaCannonHandler extends AmmoWeaponHandler {
                 report.subject = subjectId;
                 report.indent();
             }
+            // The infantry inside are not hurt: only an intentional attack on a building reaches them (TW p. 172)
             vPhaseReport.addAll(buildingReport);
-            // Damage any infantry in the building.
-            Vector<Report> infantryReport = gameManager.damageInfantryIn(coverBuilding, nDamage,
-                  coverLoc, weaponType.getInfantryDamageClass());
-            for (Report report : infantryReport) {
-                report.indent(2);
-            }
-            vPhaseReport.addAll(infantryReport);
         }
         missed = true;
     }
@@ -233,26 +226,7 @@ public class PlasmaCannonHandler extends AmmoWeaponHandler {
                 r.add(entityTarget.getLocationAbbr(hit));
                 vPhaseReport.addElement(r);
             }
-            Report r = new Report(3400);
-            r.subject = subjectId;
-            r.indent(2);
-            int extraHeat = Compute.d6(2);
-            int reducedHeat =
-                  Game.rulesManager.getRulesArmor().reduceHeatDamageByArmor(entityTarget.getArmorType(hit.getLocation()), extraHeat);
-            if (entityTarget.getArmor(hit) > 0
-                  && reducedHeat != extraHeat) {
-                entityTarget.heatFromExternal += reducedHeat;
-                r.add(reducedHeat);
-                r.choose(true);
-                r.messageId = 3406;
-                r.add(extraHeat);
-                r.add(ArmorType.forEntity(entityTarget, hit.getLocation()).getName());
-            } else {
-                entityTarget.heatFromExternal += extraHeat;
-                r.add(extraHeat);
-                r.choose(true);
-            }
-            vPhaseReport.addElement(r);
+            vPhaseReport.add(applyExternalHeat(entityTarget, PlasmaRifleHandler.rollPlasmaHeat(weaponType)));
         } else {
             super.handleEntityDamage(entityTarget, vPhaseReport, bldg, hits, nCluster, bldgAbsorbs);
         }

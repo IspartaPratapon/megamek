@@ -38,8 +38,10 @@ import java.text.DecimalFormat;
 import java.text.NumberFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
 import java.util.stream.Collectors;
 
+import jakarta.annotation.Nullable;
 import megamek.client.bot.BotClient;
 import megamek.client.bot.BotHeatEquipmentManager;
 import megamek.client.bot.ChatProcessor;
@@ -57,8 +59,15 @@ import megamek.codeUtilities.MathUtility;
 import megamek.codeUtilities.StringUtility;
 import megamek.common.*;
 import megamek.common.BulldozerMovePath.MPCostComparator;
-import megamek.common.actions.*;
-import megamek.common.annotations.Nullable;
+import megamek.common.actions.ArtilleryAttackAction;
+import megamek.common.actions.DisengageAction;
+import megamek.common.actions.EntityAction;
+import megamek.common.actions.FindClubAction;
+import megamek.common.actions.ReconCameraSpotAction;
+import megamek.common.actions.SearchlightAttackAction;
+import megamek.common.actions.SpotAction;
+import megamek.common.actions.TorsoTwistAction;
+import megamek.common.actions.WeaponAttackAction;
 import megamek.common.battleArmor.BattleArmor;
 import megamek.common.bays.Bay;
 import megamek.common.board.AllowedDeploymentHelper;
@@ -67,13 +76,16 @@ import megamek.common.board.BoardLocation;
 import megamek.common.board.Coords;
 import megamek.common.board.DeploymentElevationType;
 import megamek.common.board.ElevationOption;
+import megamek.common.compute.AimedShotLocations;
 import megamek.common.compute.Compute;
 import megamek.common.containers.PlayerIDAndList;
 import megamek.common.enums.AimingMode;
+import megamek.common.enums.ForcedWithdrawalOrder;
 import megamek.common.enums.GamePhase;
 import megamek.common.enums.MoveStepType;
 import megamek.common.equipment.AmmoMounted;
 import megamek.common.equipment.AmmoType;
+import megamek.common.equipment.BombMounted;
 import megamek.common.equipment.EquipmentMode;
 import megamek.common.equipment.GunEmplacement;
 import megamek.common.equipment.Mounted;
@@ -83,7 +95,9 @@ import megamek.common.equipment.WeaponType;
 import megamek.common.equipment.enums.BombType.BombTypeEnum;
 import megamek.common.event.GameCFREvent;
 import megamek.common.event.player.GamePlayerChatEvent;
+import megamek.common.game.BotHonorReport;
 import megamek.common.game.Game;
+import megamek.common.game.GameTurn;
 import megamek.common.game.IGame;
 import megamek.common.game.InitiativeRoll;
 import megamek.common.moves.MovePath;
@@ -92,6 +106,7 @@ import megamek.common.net.enums.PacketCommand;
 import megamek.common.net.packets.InvalidPacketDataException;
 import megamek.common.net.packets.Packet;
 import megamek.common.options.OptionsConstants;
+import megamek.common.orders.UnitOrders;
 import megamek.common.pathfinder.AeroGroundPathFinder;
 import megamek.common.pathfinder.BoardClusterTracker;
 import megamek.common.pathfinder.PathDecorator;
@@ -108,6 +123,10 @@ import org.apache.logging.log4j.Level;
 
 public class Princess extends BotClient {
     private static final MMLogger LOGGER = MMLogger.create(Princess.class);
+    /** The number of ways two dice can fall. */
+    private static final int OUTCOMES_ON_2D6 = 36;
+    /** The number of ways to roll each total on 2d6, indexed by the total. */
+    private static final int[] WAYS_TO_ROLL_ON_2D6 = { 0, 0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1 };
     private static final char PLUS = '+';
     private static final char MINUS = '-';
 
@@ -196,13 +215,21 @@ public class Princess extends BotClient {
     // path rankers and fire controls, organized by their explicitly given types to avoid confusion
     private HashMap<PathRankerType, IPathRanker> pathRankers;
     private HashMap<FireControlType, FireControl> fireControls;
-    private UnitBehavior unitBehaviorTracker;
     private FireControlState fireControlState;
     private PathRankerState pathRankerState;
     private ArtilleryTargetingControl atc;
 
-    private List<HeatMap> enemyHeatMaps;
-    private HeatMap friendlyHeatMap;
+    // What the bot has learned or decided and needs on a later turn. Reach it through getMemory().
+    private BotMemory memory;
+
+    // Which of the bot's units withdraw under forced withdrawal. Reach it through getForcedWithdrawalTracker().
+    private ForcedWithdrawalTracker forcedWithdrawalTracker;
+
+    // Carries out the orders players give the bot's units. Reach it through getUnitOrdersFollower().
+    private UnitOrdersFollower unitOrdersFollower;
+
+    // Reports on the units' orders, by radio or plainly. Reach it through getOrdersRadio().
+    private OrdersRadio ordersRadio;
 
     private Integer spinUpThreshold = null;
 
@@ -225,11 +252,8 @@ public class Princess extends BotClient {
     private AerospaceGroundOrder aerospaceGroundOrder = AerospaceGroundOrder.AUTO;
     private boolean shootAndScoot = false;
     private Coords shootAndScootHex = null;
-    private final Set<Integer> unitsScootingToHex = new HashSet<>();
     private final Set<Integer> designatedTagTargets = new HashSet<>();
     private final MoraleUtil moraleUtil = new MoraleUtil();
-    private final Set<Integer> attackedWhileFleeing = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private final Set<Integer> crippledUnits = new HashSet<>();
     private final ArtilleryCommandAndControl artilleryCommandAndControl = new ArtilleryCommandAndControl();
     // Track entities that fired an AMS manually this round
     private List<Integer> manualAMSIds;
@@ -240,13 +264,11 @@ public class Princess extends BotClient {
     // Limits types of units Princess will target and attack with enhanced targeting
     private List<Integer> enhancedTargetingTargetTypes;
     private List<Integer> enhancedTargetingAttackerTypes;
-    private SwarmContext swarmContext;
     // Controls whether Princess will use called shots on immobile targets
     private boolean useCalledShotsOnImmobileTarget;
 
     // Controls whether Princess will use enhanced targeting on targets that have partial cover
     private boolean allowCoverEnhancedTargeting;
-    private EnemyTracker enemyTracker;
     private CoverageValidator coverageValidator;
     private SwarmCenterManager swarmCenterManager;
 
@@ -455,11 +477,12 @@ public class Princess extends BotClient {
      * @param airborneTarget Whether the potential target is in the air, only relevant for aircraft shooting at other
      *                       aircraft on ground maps.
      *
-     * @return maximum weapon range for the given entity. Cached version of entity.getMaxWeaponRange()
+     * @return maximum weapon range for the given entity, in hexes, with direct-fire artillery counted at its 17-hex
+     *       reach rather than its range in map sheets. Cached version of {@link ArtilleryReach#maxWeaponRange}.
      */
     public int getMaxWeaponRange(Entity entity, boolean airborneTarget) {
         return getFireControlState().getWeaponRanges(airborneTarget)
-              .computeIfAbsent(entity.getId(), ent -> entity.getMaxWeaponRange(airborneTarget));
+              .computeIfAbsent(entity.getId(), ent -> ArtilleryReach.maxWeaponRange(entity, airborneTarget));
     }
 
     public void setFallBack(final boolean fallBack, final String reason) {
@@ -545,7 +568,7 @@ public class Princess extends BotClient {
         this.shootAndScoot = shootAndScoot;
         if (!shootAndScoot) {
             shootAndScootHex = null;
-            unitsScootingToHex.clear();
+            getMemory().forgetAllScooting();
         }
     }
 
@@ -567,7 +590,7 @@ public class Princess extends BotClient {
     public void setShootAndScootHex(final @Nullable Coords shootAndScootHex) {
         LOGGER.info("{}: setting shoot and scoot hex to {}", getName(), shootAndScootHex);
         this.shootAndScootHex = shootAndScootHex;
-        unitsScootingToHex.clear();
+        getMemory().forgetAllScooting();
         if (shootAndScootHex != null) {
             shootAndScoot = true;
         }
@@ -689,14 +712,14 @@ public class Princess extends BotClient {
         if (shootAndScootHex != null) {
             if (shootAndScootHex.equals(entity.getPosition())) {
                 // arrived at the fallback hex - hold and fire from here
-                unitsScootingToHex.remove(entity.getId());
+                getMemory().forgetScooting(entity.getId());
                 LOGGER.info("{}: {} shoot-and-scoot: reached fallback hex {} - holding and firing",
                       getName(), entity.getDisplayName(), shootAndScootHex);
                 return getHoldPositionPath(entity);
             }
             // once threatened, keep heading to the fallback hex until it arrives, even if the threat recedes
-            if (threatened || unitsScootingToHex.contains(entity.getId())) {
-                unitsScootingToHex.add(entity.getId());
+            if (threatened || getMemory().isScooting(entity.getId())) {
+                getMemory().rememberScooting(entity.getId());
                 LOGGER.info("{}: {} shoot-and-scoot: scooting toward fallback hex {}",
                       getName(), entity.getDisplayName(), shootAndScootHex);
                 sendChat(Messages.getString("Princess.shootAndScoot.movingToHex",
@@ -842,6 +865,15 @@ public class Princess extends BotClient {
     }
 
     /**
+     * A unit fighting an infantry vs. infantry action (TO:AR p. 169) leaves it by withdrawing, winning or being
+     * repulsed, not by walking out in the Movement Phase: the game lets it walk, but the action would go on
+     * without it standing there.
+     */
+    private boolean isCommittedToInfantryAction(final Entity entity) {
+        return (entity instanceof Infantry) && (entity.getInfantryCombatTargetId() != Entity.NONE);
+    }
+
+    /**
      * Builds the move path for a unit under a hold position order: the unit stays in its hex but is allowed to change
      * facing toward the closest enemy so it keeps its weapons bearing.
      *
@@ -857,10 +889,28 @@ public class Princess extends BotClient {
             return movePath;
         }
         Coords closestEnemyPosition = findClosestEnemyPosition(entity);
-        if ((closestEnemyPosition == null) || closestEnemyPosition.equals(entity.getPosition())) {
+        // a player's "when stopped" facing stands while the closest enemy is in that facing's front arc; a bot with
+        // the original waypoints has no ordered facing and turns toward the closest enemy
+        int orderedFacing = followsUnitOrders()
+              ? getUnitOrdersFollower().facingThatStandsFor(entity, getUnitOrdersFollower().stoppedFacing(entity),
+              entity.getPosition(), closestEnemyPosition)
+              : UnitOrders.FACING_AUTO;
+        int desiredFacing;
+        if ((orderedFacing != UnitOrders.FACING_AUTO)
+              && (OrderedFacing.sidesApart(entity.getFacing(), orderedFacing)
+              <= OrderedFacing.twistReach(entity))) {
+            // its torso or turret reaches the ordered facing: it twists that way in the fire phase rather than
+            // spending movement to turn, which would count as having moved
+            LOGGER.info("[BotOrders] {} (ID {}): holds facing {} and twists to the ordered facing {}",
+                  entity.getDisplayName(), entity.getId(), entity.getFacing(), orderedFacing);
             return movePath;
+        } else if (orderedFacing != UnitOrders.FACING_AUTO) {
+            desiredFacing = orderedFacing;
+        } else if ((closestEnemyPosition == null) || closestEnemyPosition.equals(entity.getPosition())) {
+            return movePath;
+        } else {
+            desiredFacing = entity.getPosition().direction(closestEnemyPosition);
         }
-        int desiredFacing = entity.getPosition().direction(closestEnemyPosition);
         int rightTurns = ((desiredFacing - entity.getFacing()) + 6) % 6;
         if (rightTurns == 0) {
             return movePath;
@@ -881,7 +931,9 @@ public class Princess extends BotClient {
     }
 
     /**
-     * Finds the position of the deployed enemy unit closest to the given unit.
+     * Finds the position of the deployed enemy unit closest to the given unit. Ejected crews that are not priority
+     * targets count only when no other enemy is deployed, so a unit holding position faces the fight rather than a
+     * pilot (#9194).
      *
      * @param entity The unit looking for enemies
      *
@@ -890,18 +942,26 @@ public class Princess extends BotClient {
     private @Nullable Coords findClosestEnemyPosition(final Entity entity) {
         Coords closestPosition = null;
         int closestDistance = Integer.MAX_VALUE;
+        Coords closestCrewPosition = null;
+        int closestCrewDistance = Integer.MAX_VALUE;
+        Set<Integer> priorityTargets = getBehaviorSettings().getPriorityUnitTargets();
         for (Iterator<Entity> enemies = game.getAllEnemyEntities(entity); enemies.hasNext(); ) {
             Entity enemy = enemies.next();
             if ((enemy.getPosition() == null) || enemy.isOffBoard() || !enemy.isDeployed()) {
                 continue;
             }
             int distance = entity.getPosition().distance(enemy.getPosition());
-            if (distance < closestDistance) {
+            if ((enemy instanceof EjectedCrew) && !priorityTargets.contains(enemy.getId())) {
+                if (distance < closestCrewDistance) {
+                    closestCrewDistance = distance;
+                    closestCrewPosition = enemy.getPosition();
+                }
+            } else if (distance < closestDistance) {
                 closestDistance = distance;
                 closestPosition = enemy.getPosition();
             }
         }
-        return closestPosition;
+        return (closestPosition == null) ? closestCrewPosition : closestPosition;
     }
 
     @Override
@@ -972,11 +1032,18 @@ public class Princess extends BotClient {
         return fireControls.get(fireControlType);
     }
 
-    public UnitBehavior getUnitBehaviorTracker() {
-        if (unitBehaviorTracker == null) {
-            unitBehaviorTracker = new UnitBehavior();
+    /**
+     * @return what this bot has learned or decided and needs again on a later turn
+     */
+    public BotMemory getMemory() {
+        if (memory == null) {
+            memory = new BotMemory(followsUnitOrders());
         }
-        return unitBehaviorTracker;
+        return memory;
+    }
+
+    public UnitBehavior getUnitBehaviorTracker() {
+        return getMemory().getUnitBehaviorTracker();
     }
 
     double getDamageAlreadyAssigned(final Targetable target) {
@@ -996,7 +1063,7 @@ public class Princess extends BotClient {
     }
 
     public void addStrategicBuildingTarget(final Coords coords) {
-        if (null == coords) {
+        if (coords == null) {
             throw new NullPointerException("Coords is null.");
         }
         if (!getGame().getBoard().contains(coords)) {
@@ -1007,7 +1074,7 @@ public class Princess extends BotClient {
     }
 
     public void removeStrategicBuildingTarget(final Coords coords) {
-        if (null == coords) {
+        if (coords == null) {
             throw new NullPointerException("Coords is null.");
         }
         if (!getGame().getBoard().contains(coords)) {
@@ -1023,8 +1090,56 @@ public class Princess extends BotClient {
 
     }
 
+    /**
+     * @return the units the bot most wants to destroy: those set in its behavior and, for a bot that follows unit
+     *       orders, every unit of an enemy convoy, which it goes for over the escorts (HammerGS, 2026-10-04)
+     */
     public Set<Integer> getPriorityUnitTargets() {
-        return getBehaviorSettings().getPriorityUnitTargets();
+        Set<Integer> targets = getBehaviorSettings().getPriorityUnitTargets();
+        if (followsUnitOrders()) {
+            targets.addAll(getUnitOrdersFollower().enemyConvoyUnitIds());
+        }
+        return targets;
+    }
+
+    /**
+     * Returns how keenly this bot goes for one of its priority targets, from 1 (shoot first) to 5. For a bot that
+     * follows unit orders, enemy convoy units are always 1, so a convoy is hit before anything a player put on the
+     * list; other units read their priority from the behavior settings, 3 when none was chosen.
+     *
+     * @param unitId the ID of a unit in {@link #getPriorityUnitTargets()}
+     *
+     * @return the target priority, 1 to 5
+     */
+    public int getTargetPriority(int unitId) {
+        if (followsUnitOrders() && getUnitOrdersFollower().enemyConvoyUnitIds().contains(unitId)) {
+            return BehaviorSettings.HIGHEST_TARGET_PRIORITY;
+        }
+        return getBehaviorSettings().getTargetPriority(unitId);
+    }
+
+    /**
+     * Logs which unit a shooter chose to fire at, and whether it is one of this bot's priority targets, so a playtest
+     * or headless log can answer "did the bot really shoot its priority targets first". Silent while the bot has no
+     * priority targets, so ordinary games are not flooded.
+     *
+     * @param shooter the unit firing
+     * @param plan    the firing plan it chose
+     */
+    private void logPriorityTargetChoice(Entity shooter, FiringPlan plan) {
+        Set<Integer> priorityTargets = getPriorityUnitTargets();
+        Targetable target = plan.getTarget();
+        if (priorityTargets.isEmpty() || (target == null)) {
+            return;
+        }
+        if (priorityTargets.contains(target.getId())) {
+            LOGGER.info("[PriorityTargets] {} (ID {}) fires at priority target {} (ID {}), target priority {}",
+                  shooter.getDisplayName(), shooter.getId(), target.getDisplayName(), target.getId(),
+                  getTargetPriority(target.getId()));
+        } else {
+            LOGGER.info("[PriorityTargets] {} (ID {}) fires at {} (ID {}), not a priority target",
+                  shooter.getDisplayName(), shooter.getId(), target.getDisplayName(), target.getId());
+        }
     }
 
     public Targetable getAppropriateTarget(Coords strategicTarget) {
@@ -1032,7 +1147,7 @@ public class Princess extends BotClient {
     }
 
     public Targetable getAppropriateTarget(Coords strategicTarget, int boardId) {
-        if (null == game.getBoard(boardId).getBuildingAt(strategicTarget)) {
+        if (game.getBoard(boardId).getBuildingAt(strategicTarget) == null) {
             return new HexTarget(strategicTarget, boardId, Targetable.TYPE_HEX_CLEAR);
         } else {
             return new BuildingTarget(strategicTarget, game.getBoard(boardId), false);
@@ -1055,78 +1170,210 @@ public class Princess extends BotClient {
 
     @Override
     protected void initTargeting() {
-        // Reset incoming guided weapon lists for each friendly unit.
-        // Reset planned TAG expected utility map
+        resetTagEstimateCaches(GamePhase.TARGETING);
+        getArtilleryTargetingControl().initializeForTargetingPhase();
+    }
+
+    /**
+     * Clears the per-phase TAG estimates: the incoming guided weapon lists and the planned TAG utility per target.
+     * Both are filled while ranking moves and planning fire, from positions that only hold for the current phase.
+     *
+     * @param phase the phase about to start, for the log line
+     */
+    private void resetTagEstimateCaches(GamePhase phase) {
+        LOGGER.debug("[TagEstimates] Clearing {} guided weapon lists and {} planned TAG utilities before the {} phase",
+              incomingGuidablesMap.size(), teamTagTargetsMap.size(), phase);
         incomingGuidablesMap.clear();
         teamTagTargetsMap.clear();
-        getArtilleryTargetingControl().initializeForTargetingPhase();
+    }
+
+    /**
+     * @param phase the phase about to start
+     *
+     * @return {@code true} if {@link #changePhase(GamePhase)} must clear the TAG estimates before this phase starts:
+     *       Movement and Firing, which run every round, and Offboard, where TAG fires. {@code false} for Targeting,
+     *       which clears them itself in {@link #initTargeting()}; the server skips that phase in any round where no
+     *       unit has artillery, which is why the other three clear them too.
+     */
+    static boolean isTagEstimateResetPhase(GamePhase phase) {
+        return switch (phase) {
+            case MOVEMENT, OFFBOARD, FIRING -> true;
+            default -> false;
+        };
     }
 
     @Override
     protected void calculateDeployment() {
-        // get the first unit
-        final int entityNum = game.getFirstDeployableEntityNum(game.getTurnForPlayer(localPlayerNumber));
-        sendChat("deploying unit " + getEntity(entityNum).getChassis(), Level.INFO);
-
-        // if we are using forced withdrawal, and the entity being considered is crippled
-        // we will opt to not re-deploy the entity
-        // isCrippled(true) to match the other withdrawal predicates: crew-crippled Meks withdraw too
-        if (getForcedWithdrawal() && getEntity(entityNum).isCrippled(true)) {
-            LOGGER.info("Declining to deploy crippled unit: {}. Removing unit.", getEntity(entityNum).getChassis());
-            sendDeleteEntity(entityNum);
+        final GameTurn turn = game.getTurnForPlayer(localPlayerNumber);
+        final Entity firstChoice = getEntityToDeploy(turn);
+        if (firstChoice == null) {
+            LOGGER.warn("{}: no unit can take this deployment turn", getName());
             return;
         }
-
-        // get a list of all coordinates to which we can deploy
-        final List<Coords> startingCoords = getStartingCoordsArray(game.getEntity(entityNum));
-        if (startingCoords.isEmpty()) {
-            LOGGER.error("No valid locations to deploy {}", getEntity(entityNum).getDisplayName());
-        }
-
-        // get the coordinates I can deploy on
-        final Coords deployCoords = getFirstValidCoords(getEntity(entityNum), startingCoords);
-        if (null == deployCoords) {
-            // if I cannot deploy anywhere, then I get rid of the entity instead so that we may go about our business
-            LOGGER.error("getCoordsAround gave no location for {}. Removing unit.", getEntity(entityNum).getChassis());
-
-            sendDeleteEntity(entityNum);
+        // a formation's leader deploys before its members, so they can deploy in their slots around it; but a unit
+        // that cannot walk on keeps the turn the server counted for it. A bot with the original waypoints deploys
+        // the unit the server counted.
+        final Entity orderedChoice = followsUnitOrders()
+              ? getEntity(getUnitOrdersFollower().chooseUnitToDeploy(firstChoice.getId(), turn))
+              : firstChoice;
+        final boolean keepsWalkOnTurn = !canWalkOnThisRound(firstChoice) && canWalkOnThisRound(orderedChoice);
+        final Entity deployEntity = keepsWalkOnTurn ? firstChoice : orderedChoice;
+        if (deployEntity == null) {
+            LOGGER.warn("{}: no unit can take this deployment turn", getName());
             return;
         }
+        final int entityNum = deployEntity.getId();
+        sendChat("deploying unit " + deployEntity.getChassis(), Level.INFO);
 
-        final Entity deployEntity = getEntity(entityNum);
+        final Coords deployCoords = getDeploymentCoords(deployEntity, entityNum, true, "deployment");
+        if (deployCoords == null) {
+            LOGGER.warn("Deployment failed, no coords for {}.", deployEntity.getChassis());
+            return;
+        }
 
         // For now, just use whatever board the unit is set to be on, usually board 0 by default
-        Board board = game.getBoard(deployEntity);
+        final Board board = game.getBoard(deployEntity);
+        final int decentFacing = getDeploymentFacing(deployEntity, board, deployCoords);
+        final Hex deployHex = board.getHex(deployCoords);
+        final Integer deployElevation = getDeploymentElevation(deployEntity, board, deployCoords, deployHex, true, entityNum);
+        if (deployElevation == null) {
+            return;
+        }
+        LOGGER.info("{} : {} deploying to {}", getName(), deployEntity.getChassis(), deployCoords);
+        deploy(entityNum, deployCoords, board.getBoardId(), decentFacing, deployElevation, new Vector<>(), false);
+    }
 
-        // first coordinate that it is legal to put this unit on now find some sort of reasonable
-        // facing. If there are deployed enemies, face them
+    /**
+     * Picks the unit to place on a deployment-phase turn. Under walk-on deployment the server only counts a turn for a
+     * unit that cannot walk on, such as a bot's tractor towing trailers, but the turn itself accepts any undeployed
+     * unit. Spending it on a unit that could have walked on left the tractor with no turn, so it never deployed.
+     *
+     * @param turn the bot's current turn; may be {@code null}
+     *
+     * @return the unit to deploy, or {@code null} if no unit can take this turn
+     */
+    @Nullable
+    Entity getEntityToDeploy(@Nullable GameTurn turn) {
+        if (turn == null) {
+            return null;
+        }
+        final Game currentGame = getGame();
+        Entity firstWalkOnUnit = null;
+        for (Entity entity : currentGame.inGameTWEntities()) {
+            if (!turn.isValidEntity(entity, currentGame) || !entity.shouldDeploy(currentGame.getRoundCount())) {
+                continue;
+            }
+            if (!canWalkOnThisRound(entity)) {
+                LOGGER.info("[WalkOnDeploy] {}: {} cannot walk on, so it takes this deployment turn",
+                      getName(),
+                      entity.getDisplayName());
+                return entity;
+            }
+            if (firstWalkOnUnit == null) {
+                firstWalkOnUnit = entity;
+            }
+        }
+        if (firstWalkOnUnit != null) {
+            LOGGER.info("[WalkOnDeploy] {}: every unit left for this deployment turn could walk on; deploying {} now",
+                  getName(),
+                  firstWalkOnUnit.getDisplayName());
+        }
+        return firstWalkOnUnit;
+    }
 
-        // specifically, face the last deployed enemy.
+    /**
+     * @param entity the unit to check
+     *
+     * @return {@code true} if the unit may enter the board during this round's movement phase
+     */
+    boolean canWalkOnThisRound(Entity entity) {
+        return Game.rulesManager.getRulesGame().canWalkOnThisRound(entity);
+    }
+
+    private @Nullable Coords getDeploymentCoords(final Entity entity,
+          final int entityId,
+          final boolean deleteEntityOnFailure,
+          final String phaseDescription) {
+        if (entity == null) {
+            return null;
+        }
+
+        if (getForcedWithdrawalTracker().isWithdrawing(entity)) {
+            LOGGER.info("Declining to deploy withdrawing unit: {}.", entity.getChassis());
+            if (deleteEntityOnFailure && (entityId != Entity.NONE)) {
+                sendDeleteEntity(entityId);
+            }
+            return null;
+        }
+
+        final List<Coords> startingCoords = getStartingCoordsArray(entity);
+        if (startingCoords.isEmpty()) {
+            LOGGER.error("No valid locations to deploy {} during {}.", entity.getDisplayName(), phaseDescription);
+            if (deleteEntityOnFailure && (entityId != Entity.NONE)) {
+                sendDeleteEntity(entityId);
+            }
+            return null;
+        }
+
+        final Coords deployCoords = getFirstValidCoords(entity, startingCoords);
+        if (deployCoords == null) {
+            LOGGER.error("getCoordsAround gave no location for {} during {}.{}",
+                  entity.getChassis(),
+                  phaseDescription,
+                  deleteEntityOnFailure ? " Removing unit." : "");
+            if (deleteEntityOnFailure && (entityId != Entity.NONE)) {
+                sendDeleteEntity(entityId);
+            }
+            return null;
+        }
+
+        return deployCoords;
+    }
+
+    private int getDeploymentFacing(final Entity entity, final Board board, final Coords deployCoords) {
+        if (followsUnitOrders()) {
+            // the facing a player ordered for when it is stopped, or its convoy's way, else toward the enemy's
+            // deployment zone
+            Optional<Coords> enemyZoneCenter = facesEnemyZoneAtDeployment() ? getEnemyDeploymentCenter(board)
+                  : Optional.empty();
+            int orderedFacing = getUnitOrdersFollower().deployment().deploymentFacing(entity, deployCoords, board,
+                  enemyZoneCenter);
+            if (orderedFacing != UnitOrders.FACING_AUTO) {
+                return orderedFacing;
+            }
+        }
+
+        // with no ordered facing or enemy zone to face, face the last deployed enemy
         int decentFacing = -1;
         for (final Entity enemy : getEnemyEntities()) {
-            if (enemy.isDeployed() && !enemy.isOffBoard() && game.onTheSameBoard(deployEntity, enemy)) {
+            if (enemy.isDeployed() && !enemy.isOffBoard() && game.onTheSameBoard(entity, enemy)) {
                 decentFacing = deployCoords.direction(enemy.getPosition());
                 break;
             }
         }
 
-        // if I haven't found a decent facing, then at least face towards
-        // the center of the board
         if (-1 == decentFacing) {
             final Coords center = new Coords(board.getWidth() / 2, board.getHeight() / 2);
             decentFacing = deployCoords.direction(center);
         }
+        return decentFacing;
+    }
 
-        final Hex deployHex = board.getHex(deployCoords);
-        int deployElevation = deployEntity.getElevation();
+    private @Nullable Integer getDeploymentElevation(final Entity entity,
+          final Board board,
+          final Coords deployCoords,
+          final Hex deployHex,
+          final boolean deleteEntityOnFailure,
+          final int entityId) {
+        int deployElevation = entity.getElevation();
 
-        if (deployEntity.isAero()) {
+        if (entity.isAero()) {
             if (board.isGround()) {
                 // keep the altitude set in the lobby, possibly starting grounded
-                deployElevation = deployEntity.getAltitude();
+                deployElevation = entity.getAltitude();
             } else if (board.isLowAltitude()) {
                 // try to keep the altitude set in the lobby, but stay above the terrain
-                var deploymentHelper = new AllowedDeploymentHelper(deployEntity,
+                var deploymentHelper = new AllowedDeploymentHelper(entity,
                       deployCoords,
                       board,
                       deployHex,
@@ -1135,19 +1382,19 @@ public class Princess extends BotClient {
                 if (allowedDeployment.isEmpty()) {
                     // that's bad, cannot deploy at all
                     LOGGER.error("Cannot find viable altitude to deploy to");
-                    sendDeleteEntity(entityNum);
-                    return;
-                } else {
-                    deployElevation = Math.max(deployEntity.getAltitude(),
-                          Collections.min(allowedDeployment).elevation());
+                    if (deleteEntityOnFailure && (entityId != Entity.NONE)) {
+                        sendDeleteEntity(entityId);
+                    }
+                    return null;
                 }
+                deployElevation = Math.max(entity.getAltitude(), Collections.min(allowedDeployment).elevation());
             }
         } else {
-            deployElevation = getDeployElevation(deployEntity, deployHex);
+            deployElevation = getDeployElevation(entity, deployHex);
             // Compensate for hex elevation where != 0...
             deployElevation -= deployHex.getLevel();
         }
-        deploy(entityNum, deployCoords, board.getBoardId(), decentFacing, deployElevation, new Vector<>(), false);
+        return deployElevation;
     }
 
     /**
@@ -1177,6 +1424,8 @@ public class Princess extends BotClient {
             }
 
             return null;
+        } else if (EmplacementDeployment.isGunEmplacementBuilding(deployedUnit)) {
+            return calculateEmplacementBuildingDeploymentCoords(deployedUnit, possibleDeployCoords);
         } else if (getGame().useVectorMove()) {
             return calculateAdvancedAerospaceDeploymentCoords(deployedUnit, possibleDeployCoords);
         } else {
@@ -1210,6 +1459,29 @@ public class Princess extends BotClient {
     }
 
     /**
+     * Picks the hex for a TO:AR gun emplacement: clear ground beside the streets, where its guns are worth the most
+     * and interlock with the other emplacements'. See {@link EmplacementDeployment}.
+     *
+     * @param deployedUnit         The emplacement being deployed
+     * @param possibleDeployCoords The coordinates being considered for deployment
+     *
+     * @return The chosen coordinates, or null if none are legal
+     */
+    private @Nullable Coords calculateEmplacementBuildingDeploymentCoords(final Entity deployedUnit,
+          final List<Coords> possibleDeployCoords) {
+        final Board board = game.getBoard(deployedUnit);
+        final List<Coords> legalCoords = possibleDeployCoords.stream()
+              .filter(c -> super.getFirstValidCoords(deployedUnit, List.of(c)) != null)
+              .toList();
+        final List<Entity> otherEmplacements = getEntitiesOwned().stream()
+              .filter(e -> (e != deployedUnit) && e.isDeployed() && (e.getPosition() != null)
+                    && (e.getBoardId() == board.getBoardId()) && EmplacementDeployment.isGunEmplacementBuilding(e))
+              .toList();
+        final Coords enemyCentre = getEnemyDeploymentCenter(board).orElse(null);
+        return EmplacementDeployment.site(game, board, deployedUnit, legalCoords, otherEmplacements, enemyCentre);
+    }
+
+    /**
      * Helper function that calculates the possible locations where a given gun emplacement can be deployed
      *
      * @param deployedUnit         The unit to check
@@ -1227,7 +1499,7 @@ public class Princess extends BotClient {
             final IBuilding building = game.getBoard(deployedUnit).getBuildingAt(coords);
             final Hex hex = game.getBoard(deployedUnit).getHex(coords);
 
-            if (null != building) {
+            if (building != null) {
                 final int buildingHeight = hex.terrainLevel(Terrains.BLDG_ELEV);
 
                 // check stacking violation at the roof level
@@ -1240,7 +1512,7 @@ public class Princess extends BotClient {
                       deployedUnit.climbMode(),
                       true);
                 // Ignore coords that could cause a stacking violation
-                if (null == violation) {
+                if (violation == null) {
                     turretDeploymentLocations.add(coords);
                 }
             }
@@ -1307,6 +1579,20 @@ public class Princess extends BotClient {
     }
 
     /**
+     * The middle of the enemy's deployment zones on a board: the average of the middles of the zones the enemy players
+     * deploy in.
+     * The bot faces the units it deploys this way, toward where the enemy will come from, and lays its formations out
+     * facing it.
+     *
+     * @param board the board the bot is deploying on
+     *
+     * @return the hex, or empty when no enemy player with units is known
+     */
+    public Optional<Coords> getEnemyDeploymentCenter(@Nullable Board board) {
+        return EnemyDeploymentZone.center(getGame(), board, getLocalPlayer());
+    }
+
+    /**
      * Rank possible deployment coordinates by hazard, path freedom, concealment
      * <p>
      * <ol>
@@ -1336,6 +1622,47 @@ public class Princess extends BotClient {
      */
     protected List<Coords> prioritizeDeploymentCoords(Entity deployedUnit, List<Coords> possibleDeployCoords) {
         return possibleDeployCoords;
+    }
+
+    /**
+     * Whether a unit with no ordered facing deploys facing the middle of the enemy's deployment zone, where the enemy
+     * will come from. Princess faces the nearest deployed enemy, as she always has; CASPAR faces the zone. The bot's
+     * own judgement goes to CASPAR first, to be measured against an unchanged Princess (HammerGS, 2026-10-03).
+     *
+     * @return {@code true} to face the enemy's deployment zone
+     */
+    protected boolean facesEnemyZoneAtDeployment() {
+        return false;
+    }
+
+    /**
+     * Whether this bot carries out the unit orders players give: routes, formations, holds, ordered facings, convoy
+     * and escort roles, and the deployment and scoring that go with them. Princess keeps her original waypoints,
+     * held in her own memory and scored by straight-line distance; CASPAR follows unit orders. Princess is the
+     * control and CASPAR the experiment (HammerGS, 2026-11-05).
+     *
+     * @return {@code true} to follow unit orders, {@code false} for the original waypoints
+     */
+    public boolean followsUnitOrders() {
+        return false;
+    }
+
+    /**
+     * Picks the hex a formation leader still to deploy will deploy on, the way it would pick it on its own turn. The
+     * starting-hex scoring stands the unit on every hex it scores and leaves it on the last, so the leader is put back
+     * off the board after: other code reads a unit with a position as one on the board.
+     */
+    private void chooseDeploymentAnchor(Entity leader, Entity pickedBy) {
+        Coords standing = leader.getPosition();
+        Coords anchor;
+        try {
+            anchor = rankDeploymentCoords(leader, getStartingCoordsArray(leader));
+        } finally {
+            leader.setPosition(standing);
+        }
+        if (anchor != null) {
+            getUnitOrdersFollower().setDeploymentAnchor(leader, anchor, pickedBy);
+        }
     }
 
     protected Coords rankDeploymentCoords(Entity deployedUnit, List<Coords> possibleDeployCoords) {
@@ -1383,9 +1710,27 @@ public class Princess extends BotClient {
                   .toList();
         }
 
+        // a bot that follows unit orders never deploys where the unit is blocked from where its lance is going, such
+        // as across water it cannot cross
+        if (followsUnitOrders()) {
+            possibleDeployCoords = getUnitOrdersFollower().keepReachable(deployedUnit, possibleDeployCoords);
+        }
+
         // Order the candidates before the capped scan below only looks at the first handful of them. Princess hands
         // them back untouched, so each unit deploys on terrain alone; subclasses may reorder to keep a force together.
         possibleDeployCoords = prioritizeDeploymentCoords(deployedUnit, possibleDeployCoords);
+
+        // where its orders decide it: a leader's anchor, a formation slot, an escort's place. Done here rather than in
+        // prioritizeDeploymentCoords, whose CASPAR override does not call super.
+        if (followsUnitOrders()) {
+            DeploymentPlanner.OrderedDeployment ordered = getUnitOrdersFollower().deployment().orderedDeployment(
+                  deployedUnit, possibleDeployCoords, (unit, hexes) -> super.getFirstValidCoords(unit, hexes),
+                  this::chooseDeploymentAnchor);
+            if (ordered.hex() != null) {
+                return ordered.hex();
+            }
+            possibleDeployCoords = ordered.candidates();
+        }
 
         // Sample LIMIT number of valid starting hexes, check accessibility and hazards within RADIUS
         int LIMIT = 20;
@@ -1410,7 +1755,7 @@ public class Princess extends BotClient {
             int size;
             for (Coords dest : localCopy) {
                 deployStep.setPosition(dest);
-                if (null != super.getFirstValidCoords(deployedUnit, List.of(dest))) {
+                if (super.getFirstValidCoords(deployedUnit, List.of(dest)) != null) {
                     hazard = -((BasicPathRanker) ranker).checkPathForHazards(mp, deployedUnit, game);
                     if (deployedUnit instanceof BuildingEntity
                           && getBoard() != null
@@ -1448,7 +1793,9 @@ public class Princess extends BotClient {
                     mp.clear();
                     mp.addStep((deployedUnit.getAnyTypeMaxJumpMP() == 0) ? MoveStepType.NONE : MoveStepType.START_JUMP);
                     mp.getLastStep().setPosition(c);
-                    current = bestRank - rankKernelAroundCoords(mp, deployedUnit, RADIUS, (BasicPathRanker) ranker);
+                    // the kernel scores the paths out of a hex, and a unit that cannot move takes none of them
+                    current = bestRank - (cannotMove(deployedUnit) ? 0
+                          : rankKernelAroundCoords(mp, deployedUnit, RADIUS, (BasicPathRanker) ranker));
                     if (current > scoreToBeat) {
                         scoreToBeat = current;
                         bestCandidate = c;
@@ -1492,9 +1839,19 @@ public class Princess extends BotClient {
             // get the first entity that can act this turn make sure weapons
             // are loaded
             shooter = getEntityToFire(fireControlState);
-        } catch (Exception e) {
-            // If we fail to get the shooter, literally nothing can be done.
-            LOGGER.error(e.getMessage(), e);
+        } catch (Exception exception) {
+            LOGGER.error(exception.getMessage(), exception);
+            clearFiringTurnWithoutShooter("Failed to determine which entity should fire");
+            return;
+        }
+
+        if (shooter == null) {
+            // getEntityToFire does not throw when nothing is eligible; it falls back to the game's first
+            // eligible entity, which is itself null when the turn list and the fire control state disagree about
+            // which units can still act. Without this guard the next line dereferences that null, and the
+            // handler at the end of the method then dereferences it a second time, so the bot sends nothing at
+            // all and stands mute for the rest of the phase.
+            clearFiringTurnWithoutShooter("No entity is eligible to fire this turn");
             return;
         }
 
@@ -1510,14 +1867,14 @@ public class Princess extends BotClient {
 
             // If my unit is forced to withdraw, don't fire unless I've been fired on
             // or I have no retreat path anyway.
-            if (getForcedWithdrawal() && shooter.isCrippled(true)) {
+            if (getForcedWithdrawalTracker().isWithdrawing(shooter)) {
                 final StringBuilder msg = new StringBuilder(shooter.getDisplayName()).append(
-                      " is crippled and withdrawing.");
+                      " is withdrawing.");
                 try {
                     if (shooter.getSwarmTargetId() != Entity.NONE) {
                         msg.append("\n\tBut will need to stop swarming before fleeing.");
                         skipFiring = true;
-                    } else if (attackedWhileFleeing.contains(shooter.getId())) {
+                    } else if (getMemory().wasAttackedWhileFleeing(shooter.getId())) {
                         msg.append("\n\tBut I was fired on, so I will return fire.");
                     } else if (hasNoRetreatPath(shooter)) {
                         msg.append("\n\tBut I have no path to my retreat edge, so I will fight on.");
@@ -1546,8 +1903,11 @@ public class Princess extends BotClient {
                       getHonorUtil(),
                       game,
                       ammoConservation);
-                if ((null != plan) && (plan.getExpectedDamage() > 0)) {
+                if ((plan != null) && (plan.getExpectedDamage() > 0)) {
                     getFireControl(shooter).loadAmmo(shooter, plan);
+                }
+                // loading ammo drops any shot that no bin has shots left for
+                if ((plan != null) && !plan.isEmpty() && (plan.getExpectedDamage() > 0)) {
                     plan.sortPlan();
 
                     // Log info and debug at different levels
@@ -1555,6 +1915,7 @@ public class Princess extends BotClient {
                     LOGGER.debug("{} - Detailed Best Firing Plan: {}",
                           shooter.getDisplayName(),
                           plan.getDebugDescription(true));
+                    logPriorityTargetChoice(shooter, plan);
 
                     // Consider making an aimed shot if the target is shut down or the attacker has
                     // a targeting computer. Alternatively, consider using the called shots optional
@@ -1735,6 +2096,15 @@ public class Princess extends BotClient {
                 }
             }
 
+            // with nothing to aim at, turn the torso or turret the way the player ordered, which costs nothing
+            int orderedTwist = followsUnitOrders() ? getUnitOrdersFollower().orderedTwist(shooter)
+                  : UnitOrders.FACING_AUTO;
+            if (orderedTwist != UnitOrders.FACING_AUTO) {
+                LOGGER.info("[BotOrders] {} (ID {}): twists to the ordered facing {}", shooter.getDisplayName(),
+                      shooter.getId(), orderedTwist);
+                miscPlan.add(new TorsoTwistAction(shooter.getId(), orderedTwist));
+            }
+
             sendAttackData(shooter.getId(), miscPlan);
         } catch (Exception e) {
             LOGGER.error(e.getMessage(), e);
@@ -1744,6 +2114,31 @@ public class Princess extends BotClient {
         }
     }
 
+
+    /**
+     * Ends a firing turn that has no shooter to declare for. A plain {@code return} is treated as success by
+     * {@link BotClient#calculateMyTurnWorker(boolean)}, so without an empty attack the turn is never resolved and
+     * the bot falls silent. Mirrors what {@code calculateMyTurnWorker} already does for the physical phase.
+     *
+     * @param reason why no shooter could be determined, for the log
+     */
+    private void clearFiringTurnWithoutShooter(String reason) {
+        int firstEntityId = Entity.NONE;
+        try {
+            firstEntityId = getGame().getFirstEntityNum(getMyTurn());
+        } catch (Exception exception) {
+            LOGGER.error(exception, "Could not find a fallback entity to clear the firing turn with.");
+        }
+
+        if (firstEntityId == Entity.NONE) {
+            LOGGER.warn("{}, and the game has no entity to fall back on; skipping the firing turn.", reason);
+            return;
+        }
+
+        LOGGER.warn("{}; sending an empty attack for entity ID {} so the turn is not lost.", reason, firstEntityId);
+        sendAttackData(firstEntityId, new Vector<>());
+    }
+
     /**
      * Calculates the targeting/ off board turn This includes firing TAG and non-direct-fire artillery
      */
@@ -1751,10 +2146,21 @@ public class Princess extends BotClient {
     protected void calculateTargetingOffBoardTurn() {
         Entity entityToFire = getGame().getFirstEntity(getMyTurn());
 
-        // if we're crippled, off-board and can do so, disengage
-        if (entityToFire.isOffBoard() &&
-              entityToFire.canFlee(entityToFire.getPosition()) &&
-              entityToFire.isCrippled(true)) {
+        if (entityToFire == null) {
+            // Same hole as calculateFiringTurn: the game can legitimately report no eligible entity, and every
+            // use below dereferences this one. The turn still has to be declared done, exactly as the normal
+            // path does at the end of this method, or the targeting phase never advances.
+            LOGGER.warn("No entity is eligible for the targeting turn; declaring it done without acting.");
+            sendDone(true);
+            return;
+        }
+
+        // if we're crippled, off-board and can do so, disengage. An off-board unit disengages once crippled whatever
+        // the bot's forced withdrawal setting, unless a gamemaster ordered otherwise.
+        boolean canDisengage = entityToFire.isOffBoard() && entityToFire.canFlee(entityToFire.getPosition());
+        boolean wantsToDisengage = entityToFire.getForcedWithdrawalOrder()
+              .isWithdrawing(true, entityToFire.isCrippled(true));
+        if (canDisengage && wantsToDisengage) {
             Vector<EntityAction> disengageVector = new Vector<>();
             disengageVector.add(new DisengageAction(entityToFire.getId()));
             sendAttackData(entityToFire.getId(), disengageVector);
@@ -1766,19 +2172,25 @@ public class Princess extends BotClient {
               getGame(),
               this);
 
+        Vector<EntityAction> actions;
         if (!firingPlan.getEntityActionVector().isEmpty()) {
             LOGGER.info("{}: targeting phase turn for {}: sending {} attack action(s)",
                   getLocalPlayer().getName(), entityToFire.getDisplayName(),
                   firingPlan.getEntityActionVector().size());
-            sendAttackData(entityToFire.getId(), firingPlan.getEntityActionVector());
+            actions = new Vector<>(firingPlan.getEntityActionVector());
         } else {
             LOGGER.info("{}: targeting phase turn for {}: no artillery attacks planned",
                   getLocalPlayer().getName(), entityToFire.getDisplayName());
             if (fireControls == null) {
                 initializeFireControls();
             }
-            sendAttackData(entityToFire.getId(), getFireControl(entityToFire).getUnjamWeaponPlan(entityToFire));
+            actions = new Vector<>(getFireControl(entityToFire).getUnjamWeaponPlan(entityToFire));
         }
+        ReconCameraSpotAction cameraSpot = ReconCameraPlanner.planSpot(getGame(), entityToFire);
+        if (cameraSpot != null) {
+            actions.add(cameraSpot);
+        }
+        sendAttackData(entityToFire.getId(), actions);
         sendDone(true);
     }
 
@@ -1826,7 +2238,13 @@ public class Princess extends BotClient {
                     }
                     ammoCount += ammoCounts.get(ammoType);
                 }
-                msg.append(" has ").append(ammoCount).append(" shots left");
+                // Launchers that share a pool each get their part of it, or ten launchers on ten shots would each
+                // fire as if all ten were theirs
+                final int sharingLaunchers = countLaunchersSharingAmmo(shooter, weaponType, ammoCounts.keySet());
+                final int pooledShots = ammoCount;
+                ammoCount = (pooledShots + sharingLaunchers - 1) / sharingLaunchers;
+                msg.append(" has ").append(pooledShots).append(" shots left, shared by ").append(sharingLaunchers)
+                      .append(" launchers: ").append(ammoCount).append(" each");
                 // Desired behavior, with 7 / 3 / 1 rounds left:
                 // At min aggro (0 of 10), fire on TN 10, 9, 7
                 // At normal aggro (5 of 10), fire on 12, 11, 10
@@ -1842,6 +2260,48 @@ public class Princess extends BotClient {
         } finally {
             LOGGER.debug(msg.toString());
         }
+    }
+
+    /**
+     * Counts the ammo-using weapons on the shooter that can fire the same ammo as the given weapon, the weapon itself
+     * included.
+     *
+     * @param shooter    the unit whose weapons are counted
+     * @param weaponType the weapon whose ammo is being shared
+     * @param ammoTypes  the ammo types the shooter carries
+     *
+     * @return how many launchers draw on that ammo, at least 1
+     */
+    private static int countLaunchersSharingAmmo(final Entity shooter, final WeaponType weaponType,
+          final Set<AmmoType> ammoTypes) {
+        final List<AmmoType> usableAmmoTypes = new ArrayList<>();
+        for (final AmmoType ammoType : ammoTypes) {
+            if (AmmoType.isAmmoValid(ammoType, weaponType)) {
+                usableAmmoTypes.add(ammoType);
+            }
+        }
+        int launchers = 0;
+        for (final WeaponMounted otherWeapon : shooter.getWeaponList()) {
+            final WeaponType otherWeaponType = otherWeapon.getType();
+            final boolean isReloadable = (otherWeaponType instanceof AmmoWeapon)
+                  && !otherWeaponType.hasFlag(WeaponType.F_ONE_SHOT);
+            if (isReloadable && firesAnyOf(otherWeaponType, usableAmmoTypes)) {
+                launchers++;
+            }
+        }
+        return Math.max(1, launchers);
+    }
+
+    /**
+     * @return {@code true} if the weapon can fire at least one of the given ammo types
+     */
+    private static boolean firesAnyOf(final WeaponType weaponType, final List<AmmoType> ammoTypes) {
+        for (final AmmoType ammoType : ammoTypes) {
+            if (AmmoType.isAmmoValid(ammoType, weaponType)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2587,9 +3047,12 @@ public class Princess extends BotClient {
 
             Mek target = (Mek) shot.getTarget();
             int maximumTN;
+            // A leg attack only reaches the legs, and a swarming unit never reaches a biped's legs
+            boolean canReachAimLocation = AimedShotLocations.canAimAt(shooter, shot.getWeapon().getType(), target,
+                  aimLocation);
 
             // If set for aimed shots, and the weapon can make aimed shots
-            if ((aimLocation != Mek.LOC_NONE) &&
+            if ((aimLocation != Mek.LOC_NONE) && canReachAimLocation &&
                   Compute.allowAimedShotWith(shot.getWeapon(),
                         target.isImmobile() ? AimingMode.IMMOBILE : AimingMode.TARGETING_COMPUTER)) {
 
@@ -2639,21 +3102,64 @@ public class Princess extends BotClient {
 
     /**
      * Gets an entity eligible to fire from a list contained in the fire control state.
+     * <p>
+     * The list is built once and used for several turns, but a later turn can accept fewer units than the one it was
+     * built on: once one ProtoMek of a Point fires, the next turns belong to the rest of that Point only. So this takes
+     * the first unit in the list that the current turn accepts, and leaves the others for later turns. Sending a unit
+     * the turn does not accept gets the attack refused (issue #9811).
+     *
+     * @return the entity to fire next, or {@code null} if neither the list nor the game has one for this turn
      */
-    Entity getEntityToFire(FireControlState fireControlState) {
+    @Nullable Entity getEntityToFire(FireControlState fireControlState) {
         if (fireControlState.getOrderedFiringEntities().isEmpty()) {
             initFiringEntities(fireControlState);
         }
 
-        // if, even after initializing entities, we have no valid entities
-        // we'll let the game determine
-        if (fireControlState.getOrderedFiringEntities().isEmpty()) {
-            return game.getFirstEntity(getMyTurn());
+        final GameTurn turn = getMyTurn();
+        final List<Entity> orderedEntities = fireControlState.getOrderedFiringEntities();
+        Entity entityToReturn = null;
+        int skippedEntities = 0;
+        for (Entity entity : orderedEntities) {
+            if (canFireOnTurn(entity, turn)) {
+                entityToReturn = entity;
+                break;
+            }
+            skippedEntities++;
         }
 
-        Entity entityToReturn = fireControlState.getOrderedFiringEntities().getFirst();
-        fireControlState.getOrderedFiringEntities().removeFirst();
-        return entityToReturn;
+        if (entityToReturn != null) {
+            orderedEntities.remove(entityToReturn);
+            if (skippedEntities > 0) {
+                LOGGER.info("[FiringOrder] Turn {} does not accept the next {} queued unit(s); firing {} instead",
+                      game.getTurnIndex(), skippedEntities, entityToReturn.getDisplayName());
+            }
+            return entityToReturn;
+        }
+
+        // if, even after initializing entities, we have no valid entities
+        // we'll let the game determine
+        Entity fallbackEntity = game.getFirstEntity(turn);
+        if (!orderedEntities.isEmpty()) {
+            LOGGER.info("[FiringOrder] Turn {} accepts none of the {} queued unit(s); the game picks {}",
+                  game.getTurnIndex(), orderedEntities.size(),
+                  (fallbackEntity == null) ? "nothing" : fallbackEntity.getDisplayName());
+        }
+        return fallbackEntity;
+    }
+
+    /**
+     * @param entity a unit queued to fire
+     * @param turn   the current turn, or {@code null} if the game has none for this bot
+     *
+     * @return {@code true} if the turn accepts this unit and the server has not refused it earlier this phase
+     */
+    private boolean canFireOnTurn(Entity entity, @Nullable GameTurn turn) {
+        if (turn == null) {
+            return false;
+        }
+        boolean isAcceptedByTurn = turn.isValidEntity(entity, game);
+        boolean wasRefusedThisPhase = isRefusedThisPhase(entity);
+        return isAcceptedByTurn && !wasRefusedThisPhase;
     }
 
     /**
@@ -2684,9 +3190,42 @@ public class Princess extends BotClient {
      * This unit should have already moved due to the isImmobilized check. via the
      * {@link #calculateMoveIndex(Entity, StringBuilder)} method.  The highest index value is moved first.
      *
-     * @return The entity that should be moved next.
+     * @return The entity that should be moved next, or {@code null} if no unit can take this turn.
      */
-    Entity getEntityToMove() {
+    @Nullable Entity getEntityToMove() {
+        final Game currentGame = getGame();
+
+        if ((currentGame != null) && (currentGame.getPhase() == GamePhase.MOVEMENT)) {
+            final GameTurn turn = currentGame.getTurnForPlayer(getLocalPlayerNumber());
+            if (turn != null) {
+                final int deployEntityNum = currentGame.getFirstDeployableEntityNum(turn);
+                if (deployEntityNum != Entity.NONE) {
+                    final Entity deployEntity = currentGame.getEntity(deployEntityNum);
+                    // A unit that cannot walk on (a tractor towing trailers) deploys in the deployment phase; the
+                    // server rejects it here, which wasted the movement turn
+                    if ((deployEntity != null) && !deployEntity.isDone() && !deployEntity.isOffBoard()
+                          && !deployEntity.isTransported() && !isRefusedThisPhase(deployEntity)
+                          && canWalkOnThisRound(deployEntity)) {
+                        LOGGER.info("Choosing {} to deploy during the movement phase.", deployEntity.getDisplayName());
+                        return deployEntity;
+                    }
+                }
+
+                // The first deployable unit is out of the running, so look at the others. Not at getEntitiesOwned():
+                // that leaves out every unit without a position, which is every unit still waiting to walk on.
+                for (final Entity entity : currentGame.inGameTWEntities()) {
+                    // A carried unit enters with its transport; the server refuses a move for it
+                    if (entity.isDone() || entity.isOffBoard() || entity.isTransported()
+                          || isRefusedThisPhase(entity) || !turn.isValidEntity(entity, currentGame)) {
+                        continue;
+                    }
+                    if (!entity.isDeployed() && canWalkOnThisRound(entity)) {
+                        LOGGER.info("Choosing {} to deploy during the movement phase.", entity.getDisplayName());
+                        return entity;
+                    }
+                }
+            }
+        }
 
         // first move useless units: immobile units, ejected MekWarrior, etc
         Entity movingEntity = null;
@@ -2701,12 +3240,23 @@ public class Princess extends BotClient {
                 continue;
             }
 
-            if (!getGame().getPhase().isSimultaneous(getGame()) &&
-                  (entity.isOffBoard() ||
-                        (null == entity.getPosition()) ||
-                        entity.isUnloadedThisTurn() ||
-                        !Objects.requireNonNull(getGame().getTurn()).isValidEntity(entity, getGame()))) {
+            if (isRefusedThisPhase(entity)) {
+                msg.append("had its move refused by the server this phase.");
+                continue;
+            }
+
+            if ((currentGame != null) && !currentGame.getPhase().isSimultaneous(currentGame)
+                  && (entity.isOffBoard() ||
+                  (entity.isUnloadedThisTurn() ||
+                   !Objects.requireNonNull(currentGame.getTurn()).isValidEntity(entity, currentGame)))) {
                 msg.append("cannot be moved.");
+                continue;
+            }
+
+            // An undeployed unit that may not walk on this round (a tractor towing trailers, or one due in a later
+            // round) has no move to make; the server would still accept a path carrying a DEPLOY step
+            if (!entity.isDeployed() && !canWalkOnThisRound(entity)) {
+                msg.append("is not deploying this round.");
                 continue;
             }
 
@@ -2758,16 +3308,36 @@ public class Princess extends BotClient {
     @Override
     protected @Nullable MovePath calculateMoveTurn() {
         try {
-            MovePath path = continueMovementFor(getEntityToMove());
+            final Entity entity = getEntityToMove();
+            if (entity == null) {
+                LOGGER.warn("{}: no unit can take this movement turn", getName());
+                return null;
+            }
+            MovePath path = continueMovementFor(entity);
             // Update the friendly heat map with movement of ground units
             if (path != null && path.getEntity().isGround()) {
-                friendlyHeatMap.updateTrackers(path);
+                getMemory().getFriendlyHeatMap().updateTrackers(path);
             }
             return path;
-        } catch (Exception ignored) {
-            LOGGER.error("Error while calculating movement");
+        } catch (Exception exception) {
+            LOGGER.error(exception, "Error while calculating movement");
             return null;
         }
+    }
+
+    /**
+     * Writes the move just chosen for a unit into the bot memory, so later turns can ask what the unit did.
+     *
+     * @param path the chosen path, or {@code null} if no move was found
+     */
+    @Override
+    protected void onMovePathChosen(@Nullable MovePath path) {
+        if (path == null) {
+            return;
+        }
+        // The cached label only: asking for a fresh one here could pin a behaviour the bot has not reached yet.
+        BehaviorType behavior = getUnitBehaviorTracker().getCachedBehaviorType(path.getEntity());
+        getMemory().rememberMove(path, getGame().getCurrentRound(), behavior);
     }
 
     @Override
@@ -2779,10 +3349,10 @@ public class Princess extends BotClient {
 
             // If my unit is forced to withdraw, don't attack unless I've been
             // attacked or I have no retreat path anyway.
-            if (getForcedWithdrawal() && attacker.isCrippled(true)) {
+            if (getForcedWithdrawalTracker().isWithdrawing(attacker)) {
                 final StringBuilder msg = new StringBuilder(attacker.getDisplayName()).append(
-                      " is crippled and withdrawing.");
-                if (attackedWhileFleeing.contains(attacker.getId())) {
+                      " is withdrawing.");
+                if (getMemory().wasAttackedWhileFleeing(attacker.getId())) {
                     msg.append("\n\tBut I was fired on, so I will hit back.");
                 } else if (hasNoRetreatPath(attacker)) {
                     msg.append("\n\tBut I have no path to my retreat edge, so I will fight on.");
@@ -2806,236 +3376,28 @@ public class Princess extends BotClient {
         try {
             initialize();
             Entity entity = getGame().getFirstEntity(getMyTurn());
-            LOGGER.debug("[PreEnd] bot calculatePreEndDeclarationsTurn: entity={}", entity);
-
-            // No selectable entity for this turn; end it so the phase can advance.
-            if (entity == null) {
-                LOGGER.debug("[PreEnd] bot: no entity for this turn; sending done");
-                sendDone(true);
-                return;
+            List<InfantryActionDeclaration> declarations = InfantryActionPlanner.plan(getGame(), getLocalPlayer(),
+                  getBehaviorSettings(), getMemory());
+            LOGGER.debug("[PreEnd] bot declaration turn: {} infantry action declaration(s)", declarations.size());
+            for (InfantryActionDeclaration declaration : declarations) {
+                sendInfantryActionDeclaration(declaration);
             }
-
-            // Only infantry can initiate combat
-            if (!(entity instanceof Infantry)) {
-                sendAttackData(entity.getId(), new Vector<>(0));
-                sendDone(true);
-                return;
-            }
-
-            // Check if already in combat
-            if (entity.getInfantryCombatTargetId() != Entity.NONE) {
-                sendAttackData(entity.getId(), new Vector<>(0));
-                sendDone(true);
-                return;
-            }
-
-            // Find potential targets (buildings/vessels in same hex or adjacent)
-            List<Entity> potentialTargets = findInfantryCombatTargets(entity);
-
-            if (potentialTargets.isEmpty()) {
-                sendAttackData(entity.getId(), new Vector<>(0));
-                sendDone(true);
-                return;
-            }
-
-            // Evaluate each target and pick best
-            Entity bestTarget = null;
-            double bestRatio = 0;
-            double initiationThreshold = InfantryCombatHelper
-                  .calculateInitiationThreshold(getBehaviorSettings().getBraveryValue());
-
-            for (Entity target : potentialTargets) {
-                if (InfantryCombatHelper.shouldInitiateCombat(
-                      entity, target, getGame(), getBehaviorSettings())) {
-                    double ratio = calculateCombatRatio(entity, target);
-                    if (ratio > bestRatio) {
-                        bestRatio = ratio;
-                        bestTarget = target;
-                    }
-                }
-            }
-
-            if (bestTarget != null) {
-                LOGGER.info("{} initiating infantry combat at {} (MPS ratio: {}, threshold: {})",
-                      entity.getDisplayName(), bestTarget.getDisplayName(),
-                      String.format("%.2f", bestRatio),
-                      String.format("%.2f", initiationThreshold));
-
-                Vector<EntityAction> actions = new Vector<>();
-                actions.add(new InitiateInfantryCombatAction(
-                      entity.getId(), bestTarget.getId()));
-                sendAttackData(entity.getId(), actions);
-            } else {
+            if (entity != null) {
                 sendAttackData(entity.getId(), new Vector<>(0));
             }
-
             sendDone(true);
-
-        } catch (Exception e) {
-            LOGGER.error(e, "Error in calculatePreEndDeclarationsTurn");
+        } catch (Exception exception) {
+            LOGGER.error(exception, "Error in calculatePreEndDeclarationsTurn");
             Entity entity = getGame().getFirstEntity(getMyTurn());
             if (entity != null) {
                 sendAttackData(entity.getId(), new Vector<>(0));
             }
             sendDone(true);
         }
-    }
-
-    @Override
-    protected void calculateInfantryVsInfantryCombatTurn() {
-        try {
-            initialize();
-            Entity entity = getGame().getFirstEntity(getMyTurn());
-
-            if (!(entity instanceof Infantry)) {
-                sendAttackData(entity.getId(), new Vector<>(0));
-                sendDone(true);
-                return;
-            }
-
-            Vector<EntityAction> actions = new Vector<>();
-
-            // Check if entity is already in infantry vs infantry combat
-            int targetId = entity.getInfantryCombatTargetId();
-
-            if (targetId != Entity.NONE) {
-                // Already in combat - check if should withdraw (attackers only)
-                if (entity.isInfantryCombatAttacker()) {
-                    if (InfantryCombatHelper.shouldWithdraw(
-                          entity, targetId, getGame(), getBehaviorSettings())) {
-
-                        Entity target = getGame().getEntity(targetId);
-                        LOGGER.info("{} withdrawing from infantry combat at {}",
-                              entity.getDisplayName(),
-                              target != null ? target.getDisplayName() : "unknown");
-
-                        actions.add(new WithdrawInfantryCombatAction(
-                              entity.getId(), targetId));
-                    }
-                }
-            } else {
-                // Not in combat - check if should reinforce existing combat
-                List<Integer> activeCombatTargets = findEligibleInfantryCombatsToReinforce(entity);
-
-                for (int combatTargetId : activeCombatTargets) {
-                    if (InfantryCombatHelper.shouldReinforce(
-                          entity, combatTargetId, getGame(), getBehaviorSettings())) {
-
-                        Entity target = getGame().getEntity(combatTargetId);
-                        LOGGER.info("{} reinforcing infantry combat at {}",
-                              entity.getDisplayName(),
-                              target != null ? target.getDisplayName() : "unknown");
-
-                        actions.add(new ReinforceInfantryCombatAction(
-                              entity.getId(), combatTargetId));
-                        break; // Only reinforce one combat per turn
-                    }
-                }
-            }
-
-            if (!actions.isEmpty()) {
-                sendAttackData(entity.getId(), actions);
-            } else {
-                sendAttackData(entity.getId(), new Vector<>(0));
-            }
-
-            sendDone(true);
-
-        } catch (Exception e) {
-            LOGGER.error(e, "Error in calculateInfantryVsInfantryCombatTurn");
-            Entity entity = getGame().getFirstEntity(getMyTurn());
-            if (entity != null) {
-                sendAttackData(entity.getId(), new Vector<>(0));
-            }
-            sendDone(true);
-        }
-    }
-
-    /**
-     * Find buildings/vessels in same hex or adjacent that could be targets for infantry combat.
-     *
-     * @param infantry The infantry unit looking for targets
-     *
-     * @return List of potential target buildings/vessels
-     */
-    private List<Entity> findInfantryCombatTargets(Entity infantry) {
-        List<Entity> targets = new ArrayList<>();
-        Coords position = infantry.getPosition();
-
-        for (Entity e : getGame().getEntitiesVector(position)) {
-            if (e.isBoardable() && e.getOwner().isEnemyOf(infantry.getOwner())) {
-                targets.add(e);
-            }
-        }
-
-        return targets;
-    }
-
-    /**
-     * Get the building entity at a specific position.
-     *
-     * @param position The coordinates to check
-     *
-     * @return The building entity at this position, or null if none
-     */
-    private Entity getBuildingAtPosition(Coords position) {
-        for (Entity e : getGame().getEntitiesVector(position)) {
-            if (e instanceof AbstractBuildingEntity) {
-                return e;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Find eligible infantry combats that this entity can reinforce. Returns target IDs of buildings/vessels with
-     * active combat in the SAME building as the entity. Per TO:AR p. 172, reinforcements must be in the same multi-hex
-     * building.
-     *
-     * @param entity The entity looking to reinforce (must be in a building)
-     *
-     * @return List of combat target IDs in the same building, empty if not in a building
-     */
-    private List<Integer> findEligibleInfantryCombatsToReinforce(Entity entity) {
-        List<Integer> nearbyCombatTargets = new ArrayList<>();
-
-        // Get the building the infantry is in (if any)
-        Entity entityBuilding = getBuildingAtPosition(entity.getPosition());
-        if (entityBuilding == null) {
-            return nearbyCombatTargets; // Not in a building
-        }
-
-        // Find all unique target IDs where combat is happening IN THE SAME BUILDING
-        for (Entity e : getGame().getEntitiesVector()) {
-            int targetId = e.getInfantryCombatTargetId();
-            if (targetId != Entity.NONE && !nearbyCombatTargets.contains(targetId)) {
-                Entity target = getGame().getEntity(targetId);
-                // Check if target IS the same building the entity is in
-                if (target != null && target.getId() == entityBuilding.getId()) {
-                    nearbyCombatTargets.add(targetId);
-                }
-            }
-        }
-
-        return nearbyCombatTargets;
-    }
-
-    /**
-     * Calculate MPS ratio for combat evaluation.
-     *
-     * @param attacker The attacking entity
-     * @param target   The target building/vessel
-     *
-     * @return MPS ratio (attacker / defender)
-     */
-    private double calculateCombatRatio(Entity attacker, Entity target) {
-        int attackerMPS = InfantryCombatHelper.calculateAttackerMPS(attacker, target);
-        int defenderMPS = InfantryCombatHelper.calculateEnemyMPS(getGame(), target, attacker);
-        return InfantryCombatHelper.calculateMPSRatio(attackerMPS, defenderMPS);
     }
 
     boolean wantsToFallBack(final Entity entity) {
-        return (entity.isCrippled(true) && getForcedWithdrawal()) || getFallBack();
+        return getForcedWithdrawalTracker().isWithdrawing(entity) || getFallBack();
     }
 
     /**
@@ -3062,8 +3424,7 @@ public class Princess extends BotClient {
      * @return Whether or not the entity is falling back.
      */
     boolean isFallingBack(final Entity entity) {
-        return (getBehaviorSettings().shouldAutoFlee() ||
-              (getBehaviorSettings().isForcedWithdrawal() && entity.isCrippled(true)));
+        return getBehaviorSettings().shouldAutoFlee() || getForcedWithdrawalTracker().isWithdrawing(entity);
     }
 
     /**
@@ -3074,19 +3435,27 @@ public class Princess extends BotClient {
      * @return Whether or not this entity can shoot while falling back.
      */
     boolean canShootWhileFallingBack(Entity entity) {
-        return attackedWhileFleeing.contains(entity.getId());
+        return getMemory().wasAttackedWhileFleeing(entity.getId());
     }
 
     boolean mustFleeBoard(final Entity entity) {
+        // a player's edge order decides: exit by the edge once on it, or hold at the edge and never leave
+        if (followsUnitOrders() && getUnitOrdersFollower().isOrderedToHoldAtEdge(entity)) {
+            return false;
+        } else if (followsUnitOrders() && getUnitOrdersFollower().isOrderedToExit(entity)) {
+            return entity.canFlee(entity.getPosition())
+                  && (0 >= getPathRanker(entity).distanceToHomeEdge(entity.getPosition(), entity.getBoardId(),
+                  getHomeEdge(entity), getGame()));
+        }
         if (!isFallingBack(entity)) {
             return false;
-        } else if (!entity.canFlee(entity.getPosition())) {
+        } else if (!entity.canFlee(entity.getPosition()) || entity.getPosition() == null) {
             return false;
         } else if (0 < getPathRanker(entity).distanceToHomeEdge(entity.getPosition(), entity.getBoardId(),
               getHomeEdge(entity), getGame())) {
             return false;
         } else {
-            return getFleeBoard() || (entity.isCrippled(true) && getForcedWithdrawal());
+            return getFleeBoard() || getForcedWithdrawalTracker().isWithdrawing(entity);
         }
     }
 
@@ -3179,11 +3548,7 @@ public class Princess extends BotClient {
         int recurring = mover.getEngineCritHeat();
 
         if (!leavingThisHex && isStandingInFire(mover)) {
-            int fireHeat = FIRE_HEAT_PER_TURN;
-            if ((mover instanceof Mek mek) && mek.hasIntactHeatDissipatingArmor()) {
-                fireHeat /= 2;
-            }
-            recurring += fireHeat;
+            recurring += Game.rulesManager.getRulesArmor().reduceNonLocationHeat(mover, FIRE_HEAT_PER_TURN);
         }
 
         return recurring;
@@ -3203,7 +3568,7 @@ public class Princess extends BotClient {
         }
 
         final Hex hex = getGame().getHex(mover.getPosition(), mover.getBoardId());
-        return (null != hex) && hex.containsTerrain(Terrains.FIRE) && (0 < hex.getFireTurn());
+        return (hex != null) && hex.containsTerrain(Terrains.FIRE) && (0 < hex.getFireTurn());
     }
 
     boolean isImmobilized(final Entity mover) {
@@ -3274,9 +3639,260 @@ public class Princess extends BotClient {
         return getGame().getOptions().booleanOption(name);
     }
 
+    /**
+     * This deploys trailers behind a tractor, if any are attached. It is called when a tractor is deployed for
+     * walk-on-deployment
+     *
+     * @param tractor Entity pulling
+     */
+    private void deployTrain(Entity tractor) {
+        if (tractor.getAllTowedUnits().isEmpty()) {
+            return;
+        }
+
+        int trailerCount = tractor.getAllTowedUnits().size();
+        List<Coords> trainPath = TrainLayout.deploymentPath(tractor.getPosition(),
+              tractor.getFacing(),
+              trailerCount);
+        List<Integer> trainFacings = new ArrayList<>();
+        for (int step = 0; step < trainPath.size(); step++) {
+            trainFacings.add(tractor.getFacing());
+        }
+
+        List<TrainLayout.TrainPlacement> placements = TrainLayout.computeLayout(
+              tractor.getGame(),
+              tractor,
+              tractor.getPosition(),
+              tractor.getFacing(),
+              trainPath,
+              trainFacings);
+
+        TrainLayout.applyLayout(tractor.getGame(), placements);
+
+        for (TrainLayout.TrainPlacement placement : placements) {
+            Entity trailer = tractor.getGame().getEntity(placement.entityId());
+            if (trailer == null) {
+                continue;
+            }
+            trailer.setBoardId(tractor.getBoardId());
+            trailer.setElevation(tractor.getElevation());
+            trailer.setSecondaryFacing(trailer.getFacing());
+        }
+    }
+
+    /**
+     * Turns to try when fitting a walk-on train, nearest the wanted facing first: straight on, one step either way,
+     * two steps either way, then about face.
+     */
+    private static final int[] TRAIN_FACING_TURNS = { 0, 1, -1, 2, -2, 3 };
+
+    /**
+     * Finds a facing that lets the whole train fit its tractor's walk-on zone, trying the wanted facing first and then
+     * turning away from it one step at a time. Each train hex is checked against the tractor's zone, as the server
+     * does; a trailer's own zone does not matter.
+     *
+     * @param tractor       the tractor at the head of the train
+     * @param tractorHex    the hex the tractor would walk on to
+     * @param boardId       the board being deployed to
+     * @param wantedFacing  the facing Princess would like the tractor to have
+     *
+     * @return the nearest facing that fits, or {@code null} if none does
+     */
+    private @Nullable Integer findLegalTrainFacing(Entity tractor, Coords tractorHex, int boardId, int wantedFacing) {
+        for (int turn : TRAIN_FACING_TURNS) {
+            int facing = FireControl.correctFacing(wantedFacing + turn);
+            if (TrainLayout.firstIllegalDeploymentHex(getGame(), tractor, tractorHex, boardId, facing) == null) {
+                return facing;
+            }
+        }
+        return null;
+    }
+
+    @Nullable MovePath calculateDeploymentPathForMovementPhase(final Entity entity) {
+        // Only isDeployed() decides this. The position below is set on the bot's local copy before the path is
+        // sent, so after a rejected attempt the unit is still undeployed but already has a position.
+        if ((entity == null) || entity.isDeployed()) {
+            return null;
+        }
+
+        final Coords deployCoords = getDeploymentCoords(entity, Entity.NONE, false, "movement-phase deployment");
+        if (deployCoords == null) {
+            LOGGER.warn("{}: {} has no deployment coordinates, so will not deploy", getName(), entity.getDisplayName());
+            return null;
+        }
+
+        final Board board = game.getBoard(entity);
+        final Hex deployHex = board.getHex(deployCoords);
+        final int decentFacing = getDeploymentFacing(entity, board, deployCoords);
+        final Integer deployElevation = getDeploymentElevation(entity, board, deployCoords, deployHex, false, Entity.NONE);
+        if (deployElevation == null) {
+            return null;
+        }
+
+        entity.setPosition(deployCoords);
+        entity.setBoardId(board.getBoardId());
+        entity.setFacing(decentFacing);
+        entity.setSecondaryFacing(decentFacing);
+        if (entity.isAero()) {
+            entity.setAltitude(deployElevation);
+        } else {
+            entity.setElevation(deployElevation);
+        }
+        // Deploy the train if there is one, before we calculate movement. The whole train has to fit the tractor's
+        // walk-on zone, so turn it until it does, starting from the facing Princess wants.
+        if (!entity.getAllTowedUnits().isEmpty()) {
+            final Integer trainFacing = findLegalTrainFacing(entity, deployCoords, board.getBoardId(), decentFacing);
+            if (trainFacing == null) {
+                LOGGER.warn("[WalkOnDeploy] {}: {} cannot fit its train at {} in any facing, so will not deploy",
+                      getName(),
+                      entity.getDisplayName(),
+                      deployCoords);
+                return null;
+            }
+            LOGGER.info("[WalkOnDeploy] {}: {} walks on a {}-hex train at {} facing {} (wanted {})",
+                  getName(),
+                  entity.getDisplayName(),
+                  TrainLayout.trainLengthInHexes(getGame(), entity),
+                  deployCoords,
+                  trainFacing,
+                  decentFacing);
+            entity.setFacing(trainFacing);
+            entity.setSecondaryFacing(trainFacing);
+            deployTrain(entity);
+        }
+
+        // A movement-phase deployment can be re-evaluated after the bot has already chosen a valid deployment
+        // hex/position, and the cached path set can still reflect a non-deploy movement enumeration. Force a fresh
+        // deployment-aware recalculation for this unit before ranking so the DEPLOY step is not silently dropped.
+        getPrecognition().ensureUpToDate();
+        getPrecognition().getPathEnumerator().getUnitPaths().remove(entity.getId());
+        getPrecognition().getPathEnumerator().getLongRangePaths().remove(entity.getId());
+        getPrecognition().getPathEnumerator().recalculateMovesFor(entity, true);
+        // Every path built above starts with a DEPLOY step; the filter is a safety net, because a path without one
+        // reaches the server as a skipped turn
+        final List<MovePath> paths = keepDeploymentPaths(getMovePathsAndSetNecessaryTargets(entity, false));
+        if (paths.isEmpty()) {
+            LOGGER.warn("[WalkOnDeploy] {}: {} has no deploying paths for behavior {}, so will deploy only",
+                  getName(),
+                  entity.getDisplayName(),
+                  getUnitBehaviorTracker().getBehaviorType(entity, this));
+            final MovePath deployOnly = new MovePath(game, entity);
+            deployOnly.addStep(MoveStepType.DEPLOY);
+            return deployOnly;
+        }
+
+        final IPathRanker pathRanker = getPathRanker(entity);
+        pathRanker.initUnitTurn(entity, getGame());
+        final double fallTolerance = getBehaviorSettings().getFallShameIndex() / 20d + 0.50d;
+        // The ranker can swap in a fresh path set (move-to-contact re-rank), so filter its output as well
+        final TreeSet<RankedPath> rankedPaths = keepDeployingRankedPaths(pathRanker.rankPaths(paths,
+              getGame(),
+              getMaxWeaponRange(entity),
+              fallTolerance,
+              getEnemyEntities(),
+              getBehaviorSettings().isExclusiveMutualSupport() ? getEntitiesOwned() : getFriendEntities()));
+        if (rankedPaths.isEmpty()) {
+            LOGGER.warn("[WalkOnDeploy] {}: {} has no ranked deploying paths, so will deploy only",
+                  getName(),
+                  entity.getDisplayName());
+            final MovePath deployOnly = new MovePath(game, entity);
+            deployOnly.addStep(MoveStepType.DEPLOY);
+            return deployOnly;
+        }
+        final RankedPath bestPath = pathRanker.getBestPath(rankedPaths);
+        if (bestPath == null) {
+            LOGGER.info("{}: {} has no best path, so will deploy only", getName(), entity.getDisplayName());
+            final MovePath deployOnly = new MovePath(game, entity);
+            deployOnly.addStep(MoveStepType.DEPLOY);
+            return deployOnly;
+        }
+        LOGGER.info("{}: {} chose to {} with a hexes moved of {} and MP used of {}. Deployment Step: {}",
+                    getName(),
+                    entity.getDisplayName(),
+                    bestPath.getPath().getLastStepMovementType(),
+                    bestPath.getPath().getHexesMoved(),
+                    bestPath.getPath().getMpUsed(),
+                    bestPath.getPath().contains(MoveStepType.DEPLOY));
+        return bestPath.getPath();
+    }
+
+    /**
+     * Keeps only the paths that deploy the unit. An undeployed unit's path must contain a {@code DEPLOY} step, or the
+     * server treats it as a skipped turn and the unit stays off the board.
+     *
+     * @param paths candidate paths; may be {@code null}
+     *
+     * @return the paths that contain a {@code DEPLOY} step; empty, never {@code null}
+     */
+    static List<MovePath> keepDeploymentPaths(@Nullable List<MovePath> paths) {
+        final List<MovePath> deploymentPaths = new ArrayList<>();
+        if (paths == null) {
+            return deploymentPaths;
+        }
+        for (MovePath path : paths) {
+            if (path.contains(MoveStepType.DEPLOY)) {
+                deploymentPaths.add(path);
+            }
+        }
+        return deploymentPaths;
+    }
+
+    /**
+     * Keeps only the ranked paths that deploy the unit. The result uses the same ordering as the input, so the best
+     * path stays first.
+     *
+     * @param rankedPaths ranked candidate paths
+     *
+     * @return the ranked paths that contain a {@code DEPLOY} step
+     */
+    static TreeSet<RankedPath> keepDeployingRankedPaths(TreeSet<RankedPath> rankedPaths) {
+        final TreeSet<RankedPath> deployingPaths = new TreeSet<>(rankedPaths.comparator());
+        for (RankedPath rankedPath : rankedPaths) {
+            if (rankedPath.getPath().contains(MoveStepType.DEPLOY)) {
+                deployingPaths.add(rankedPath);
+            }
+        }
+        return deployingPaths;
+    }
+
+    private static boolean hasJumpDeclaration(@Nullable MovePath path) {
+        return (path != null) && (path.contains(MoveStepType.START_JUMP)
+              || path.contains(MoveStepType.JUMP_MEK_MECHANICAL_BOOSTER));
+    }
+
+    private static boolean hasJumpDeclaration(List<MovePath> paths) {
+        if ((paths == null) || paths.isEmpty()) {
+            return false;
+        }
+        for (MovePath path : paths) {
+            if (hasJumpDeclaration(path)) {
+               return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isJumpDeclaration(MoveStepType type) {
+        return (type == MoveStepType.START_JUMP) || (type == MoveStepType.JUMP_MEK_MECHANICAL_BOOSTER);
+    }
+
     @Override
     protected MovePath continueMovementFor(final Entity entity) {
         Objects.requireNonNull(entity, "Entity is null.");
+
+        if (!entity.isDeployed() || (entity.getPosition() == null)) {
+            final MovePath deploymentMovePath;
+            try {
+                deploymentMovePath = calculateDeploymentPathForMovementPhase(entity);
+            } finally {
+                // The walk-on path pauses Precognition to rebuild its paths. Left paused, it never handles the next
+                // movement phase's events, so the next move picks a stale path that still deploys (issue #9601)
+                getPrecognition().unPause();
+            }
+            if (deploymentMovePath != null) {
+                return deploymentMovePath;
+            }
+        }
 
         try {
             // a hold position order trumps all other movement; airborne units are exempt because they
@@ -3290,9 +3906,30 @@ public class Princess extends BotClient {
                 return getShootAndScootPath(entity);
             }
 
+            if (isCommittedToInfantryAction(entity)) {
+                LOGGER.info("[InfantryAction] {}: {} is committed to the action in building {} and holds its ground",
+                      getName(), entity.getDisplayName(), entity.getInfantryCombatTargetId());
+                return getHoldPositionPath(entity);
+            }
+
             if (getHoldPosition() && !entity.isAirborne() && !entity.isAirborneVTOLorWIGE()) {
                 LOGGER.info("{}: {} is holding position", getName(), entity.getDisplayName());
                 return getHoldPositionPath(entity);
+            }
+
+            if (followsUnitOrders() && getUnitOrdersFollower().isHolding(entity) && !entity.isAirborne()
+                  && !entity.isAirborneVTOLorWIGE()) {
+                LOGGER.info("[BotOrders] {} (ID {}) round {}: HOLD - {}", entity.getDisplayName(), entity.getId(),
+                      game.getCurrentRound(), getUnitOrdersFollower().holdReason(entity));
+                return getHoldPositionPath(entity);
+            }
+
+            if (followsUnitOrders() && getUnitOrdersFollower().isOrderedToExit(entity) && mustFleeBoard(entity)) {
+                LOGGER.info("[BotOrders] {} (ID {}) round {}: EXIT_BY_EDGE - leaving by the {} edge",
+                      entity.getDisplayName(), entity.getId(), game.getCurrentRound(), getHomeEdge(entity));
+                final MovePath exitPath = new MovePath(game, entity);
+                exitPath.addStep(MoveStepType.FLEE);
+                return exitPath;
             }
 
             // figure out who moved last, and whose move lists need to be updated
@@ -3301,13 +3938,21 @@ public class Princess extends BotClient {
             LOGGER.debug("Moving {} (ID {})", entity.getDisplayName(), entity.getId());
             getPrecognition().ensureUpToDate();
 
-            if (isFallingBack(entity)) {
+            if (getUnitBehaviorTracker().isFollowingOrdersOverWithdrawal(entity, this)) {
+                // A crippled unit the player has sent somewhere goes there instead of withdrawing (issue #9038). It
+                // stays a withdrawing unit for firing and honor, but does not run for, or leave by, its retreat edge.
+                if (followsUnitOrders()) {
+                    getOrdersRadio().report(entity, OrdersRadio.RadioEvent.FOLLOWING_ORDERS,
+                          describeOrderedDestination(entity));
+                } else {
+                    reportFollowingWaypoint(entity);
+                }
+            } else if (isFallingBack(entity)) {
                 String msg = entity.getDisplayName();
                 if (getFallBack()) {
-                    msg += " is falling back.";
-                } else if (entity.isCrippled(true)) {
-                    // isCrippled(true) matches isFallingBack above, so a crew-crippled Mek gets a message too
-                    msg += " is crippled and withdrawing.";
+                    msg = Messages.getString("Princess.fallingBack", entity.getDisplayName());
+                } else if (getForcedWithdrawalTracker().isWithdrawing(entity)) {
+                    msg = Messages.getString("Princess.withdrawing", entity.getDisplayName());
                 }
                 LOGGER.debug(msg);
                 sendChat(msg, Level.ERROR);
@@ -3354,7 +3999,7 @@ public class Princess extends BotClient {
 
             final List<MovePath> paths = getMovePathsAndSetNecessaryTargets(entity, false);
 
-            if (null == paths) {
+            if (paths == null) {
                 LOGGER.warn("No valid paths found.");
                 return performPathPostProcessing(new MovePath(game, entity), 0);
             }
@@ -3370,12 +4015,22 @@ public class Princess extends BotClient {
             // fall tolerance range between 0.50 and 1.0
             final double fallTolerance = getBehaviorSettings().getFallShameIndex() / 20d + 0.50d;
 
-            final TreeSet<RankedPath> rankedPaths = getPathRanker(entity).rankPaths(paths,
-                  getGame(),
-                  getMaxWeaponRange(entity),
-                  fallTolerance,
-                  getEnemyEntities(),
-                  getBehaviorSettings().isExclusiveMutualSupport() ? getEntitiesOwned() : getFriendEntities());
+            // each unit in a formation keeps to the formation's pace, up to its own walk or run
+            final List<MovePath> pacedPaths = followsUnitOrders()
+                  ? getUnitOrdersFollower().limitToFormationPace(entity, paths) : paths;
+            // the unit's active waypoint is worked out once for all its moves, not for each one scored
+            getUnitBehaviorTracker().beginRanking(entity, this);
+            final TreeSet<RankedPath> rankedPaths;
+            try {
+                rankedPaths = getPathRanker(entity).rankPaths(pacedPaths,
+                      getGame(),
+                      getMaxWeaponRange(entity),
+                      fallTolerance,
+                      getEnemyEntities(),
+                      getBehaviorSettings().isExclusiveMutualSupport() ? getEntitiesOwned() : getFriendEntities());
+            } finally {
+                getUnitBehaviorTracker().endRanking();
+            }
 
             final long stop_time = java.lang.System.currentTimeMillis();
 
@@ -3427,6 +4082,10 @@ public class Princess extends BotClient {
     @Override
     protected void initFiring() {
         try {
+            // Weapon attacks are declared now, so this is how enemy units stand when they fire. Damage taken in this
+            // phase must not count against the shots they fire in it (issue #9867).
+            checkForBrokenEnemies();
+            rememberBrokenEnemiesAtDeclaration();
             initialize();
 
             // ----Debugging: print out any errors made in guessing to hit
@@ -3441,6 +4100,10 @@ public class Princess extends BotClient {
                 }
             }
             // -----------------------------------------------------------------------
+
+            // A turret can die between the start of movement and now (fire, for one), so recheck the buildings
+            // picked up for their turrets before anyone shoots at them.
+            dropEmptyTurretBuildingTargets();
 
             // Pick up on any infantry/BA in buildings post-movement and shoot
             // their buildings, similar to the turret check
@@ -3496,117 +4159,157 @@ public class Princess extends BotClient {
      * standard "circle", sometimes it's pruned long-range movement paths
      */
     public List<MovePath> getMovePathsAndSetNecessaryTargets(Entity mover, boolean forceMoveToContact) {
-        // if the mover can't move, then there's nothing for us to do here, let's cut out.
-        if (mover.isImmobile()) {
-            return Collections.emptyList();
-        }
-
-        BehaviorType behavior = forceMoveToContact ?
-              BehaviorType.MoveToContact :
-              unitBehaviorTracker.getBehaviorType(mover, this);
-        // during the movement phase, it is technically necessary to clear this data between each unit
-        // as the state of the board may have changed due to crashes etc.
-        // generating movable clusters is a relatively cheap operation, so it's not a big deal
-        getClusterTracker().clearMovableAreas();
-        getClusterTracker().updateMovableAreas(mover);
-
-        // basic idea:
-        // if we're "in battle", just use the standard set of move paths
-        // if we're trying to get somewhere
-        //  - sort all long range paths by "mp cost" (actual MP + how long it'll take to do terrain leveling)
-        //  - set the first terrain/building as 'strategic target' if the shortest path requires terrain leveling
-        //  - if the first strategic target is in LOS at the pruned end of the shortest path,
-        //      then we actually return the paths for "engaged" behavior
-        //  - if we're unable to get where we're going, use standard set of move paths
-        switch (behavior) {
-            case Engaged:
-                return getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
-            case MoveToDestination:
-            case MoveToContact:
-            case ForcedWithdrawal:
-            default: {
-                List<BulldozerMovePath> bulldozerPaths = getPrecognition().getPathEnumerator()
-                      .getLongRangePaths()
-                      .get(mover.getId());
-
-                // for whatever reason (most likely it's wheeled), there are no long-range paths for this unit,
-                // so just have it mill around in place as usual. Also set the behavior to "no path to destination"
-                // so it doesn't hump the walls due to "self preservation mods"
-                if ((bulldozerPaths == null) || bulldozerPaths.isEmpty()) {
-                    if (!mover.isAirborne()) {
-                        getUnitBehaviorTracker().overrideBehaviorType(mover, BehaviorType.NoPathToDestination);
-                    }
-                    return getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
-                }
-
-                bulldozerPaths.sort(new MPCostComparator());
-
-                // if the quickest route needs some terrain adjustments, let's get working on that
-                Targetable levelingTarget = null;
-
-                if (bulldozerPaths.getFirst().needsLeveling()) {
-                    levelingTarget = getAppropriateTarget(bulldozerPaths.getFirst().getCoordsToLevel().getFirst(),
-                          mover.getBoardId());
-                    getFireControlState().addAdditionalTarget(levelingTarget);
-                    sendChat("Hex " +
-                          levelingTarget.getPosition().toFriendlyString() +
-                          " impedes route to destination, targeting for clearing.", Level.INFO);
-                }
-
-                // if any of the long range paths, pruned, are within LOS of leveling coordinates, then we're actually
-                // just going to go back to the standard unit paths
-                List<MovePath> prunedPaths = new ArrayList<>();
-                for (BulldozerMovePath movePath : bulldozerPaths) {
-                    BulldozerMovePath prunedPath = movePath.clone();
-                    prunedPath.clipToPossible();
-
-                    if (levelingTarget != null) {
-                        LosEffects los = LosEffects.calculateLOS(game,
-                              mover,
-                              levelingTarget,
-                              prunedPath.getFinalCoords(),
-                              levelingTarget.getPosition(),
-                              mover.getBoardId(),
-                              false);
-
-                        // break out of this loop, we can get to the thing we're trying to level this turn, so let's
-                        // use normal movement routines to move into optimal position to blow it up
-                        // Also set the behavior to "engaged"
-                        // so it doesn't hump walls due to "self-preservation mods"
-                        if (los.canSee()) {
-                            // if we've explicitly forced 'move to contact' behavior, don't flip back to 'engaged'
-                            if (!forceMoveToContact) {
-                                getUnitBehaviorTracker().overrideBehaviorType(mover, BehaviorType.Engaged);
-                            }
-
-                            return getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
-                        }
-                    }
-
-                    // add the pruned path to the list of paths we'll be returning
-                    prunedPaths.add(prunedPath);
-
-                    // also return some paths that go a little slower than max speed
-                    // in case the faster path would force an unwanted PSR or MASC check
-                    prunedPaths.addAll(PathDecorator.decoratePath(prunedPath));
-                    // Return some of the already-computed unit paths as well.
-                    prunedPaths.addAll(getPrecognition().getPathEnumerator()
-                          .getSimilarUnitPaths(mover.getId(), prunedPath));
-                }
-                return prunedPaths;
+        final Lock entityLock = getPrecognition().getPathEnumerator().getPathLock(mover);
+        entityLock.lock();
+        try {
+            // if the mover can't move, then there's nothing for us to do here, let's cut out.
+            if (mover.isImmobile()) {
+                return Collections.emptyList();
             }
+
+            // No recalculation here: a walk-on unit's paths were just rebuilt with the DEPLOY step by
+            // calculateDeploymentPathForMovementPhase, and rebuilding them again doubled its planning time.
+            BehaviorType behavior = forceMoveToContact ?
+                  BehaviorType.MoveToContact :
+                  getUnitBehaviorTracker().getBehaviorType(mover, this);
+            // during the movement phase, it is technically necessary to clear this data between each unit
+            // as the state of the board may have changed due to crashes etc.
+            // generating movable clusters is a relatively cheap operation, so it's not a big deal
+            getClusterTracker().clearMovableAreas();
+            getClusterTracker().updateMovableAreas(mover);
+
+            List<MovePath> result;
+            // basic idea:
+            // if we're "in battle", just use the standard set of move paths
+            // if we're trying to get somewhere
+            //  - sort all long range paths by "mp cost" (actual MP + how long it'll take to do terrain leveling)
+            //  - set the first terrain/building as 'strategic target' if the shortest path requires terrain leveling
+            //  - if the first strategic target is in LOS at the pruned end of the shortest path,
+            //      then we actually return the paths for "engaged" behavior
+            //  - if we're unable to get where we're going, use standard set of move paths
+            switch (behavior) {
+                case Engaged:
+                    result = getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
+                    break;
+                case MoveToDestination:
+                case MoveToContact:
+                case ForcedWithdrawal:
+                default: {
+                    List<BulldozerMovePath> bulldozerPaths = getPrecognition().getPathEnumerator()
+                          .getLongRangePathsFor(mover);
+
+                    // for whatever reason (most likely it's wheeled), there are no long-range paths for this unit,
+                    // so just have it mill around in place as usual. Also set the behavior to "no path to destination"
+                    // so it doesn't hump the walls due to "self preservation mods"
+                    if ((bulldozerPaths == null) || bulldozerPaths.isEmpty()) {
+                        // A unit with a player's route or edge order keeps heading there: its moves are still scored
+                        // by the distance to the waypoint by the real route, which does not need a long-range path.
+                        // Labelling it "no path" would take away that pull and leave it standing still. Only a bot
+                        // that follows unit orders scores by the real route.
+                        boolean hasOrderedDestination = followsUnitOrders()
+                              && (getUnitBehaviorTracker().getActiveWaypoint(mover, this).isPresent()
+                              || getUnitOrdersFollower().getOrderedEdge(mover).isPresent());
+                        if (hasOrderedDestination) {
+                            LOGGER.info("[BotOrders] {} (ID {}): no long-range path; steering by the route distance",
+                                  mover.getDisplayName(), mover.getId());
+                        } else if (!mover.isAirborne()) {
+                            getUnitBehaviorTracker().overrideBehaviorType(mover, BehaviorType.NoPathToDestination);
+                        }
+                        result = getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
+                        break;
+                    }
+
+                    bulldozerPaths.sort(new MPCostComparator());
+
+                    if (followsUnitOrders() && bulldozerPaths.getFirst().needsLeveling()
+                          && getUnitOrdersFollower().hasWalkingRoute(mover)) {
+                        // clearing a way is the last resort, for when no way on foot exists (HammerGS, 2026-10-01): a
+                        // unit on a player's route that can walk round goes round. Clearing one stopped a Stalker to
+                        // shoot the town's south block and took away its route's pull, and it fell out of its lance
+                        LOGGER.info("[BotOrders] {} (ID {}) round {}: NO_LEVELING - the quickest way runs through {}, "
+                                    + "but a way on foot exists; walking round", mover.getDisplayName(), mover.getId(),
+                              game.getCurrentRound(),
+                              bulldozerPaths.getFirst().getCoordsToLevel().getFirst().getBoardNum());
+                        result = getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
+                        break;
+                    }
+
+                    // if the quickest route needs some terrain adjustments, let's get working on that
+                    Targetable levelingTarget = null;
+
+                    if (bulldozerPaths.getFirst().needsLeveling()) {
+                        levelingTarget = getAppropriateTarget(bulldozerPaths.getFirst().getCoordsToLevel().getFirst(),
+                              mover.getBoardId());
+                        getFireControlState().addAdditionalTarget(levelingTarget);
+                        sendChat("Hex " +
+                              levelingTarget.getPosition().toFriendlyString() +
+                              " impedes route to destination, targeting for clearing.", Level.INFO);
+                    }
+
+                    // if any of the long range paths, pruned, are within LOS of leveling coordinates, then we're actually
+                    // just going to go back to the standard unit paths
+                    List<MovePath> prunedPaths = new ArrayList<>();
+                    for (BulldozerMovePath movePath : bulldozerPaths) {
+                        BulldozerMovePath prunedPath = movePath.clone();
+                        prunedPath.clipToPossible();
+
+                        if (levelingTarget != null) {
+                            LosEffects los = LosEffects.calculateLOS(game,
+                                  mover,
+                                  levelingTarget,
+                                  prunedPath.getFinalCoords(),
+                                  levelingTarget.getPosition(),
+                                  mover.getBoardId(),
+                                  false);
+
+                            // break out of this loop, we can get to the thing we're trying to level this turn, so let's
+                            // use normal movement routines to move into optimal position to blow it up
+                            // Also set the behavior to "engaged"
+                            // so it doesn't hump walls due to "self-preservation mods"
+                            if (los.canSee()) {
+                                // if we've explicitly forced 'move to contact' behavior, don't flip back to 'engaged'
+                                if (!forceMoveToContact) {
+                                    getUnitBehaviorTracker().overrideBehaviorType(mover, BehaviorType.Engaged);
+                                }
+
+                                result = getPrecognition().getPathEnumerator().getUnitPaths().get(mover.getId());
+                                break;
+                            }
+                        }
+
+                        // add the pruned path to the list of paths we'll be returning
+                        prunedPaths.add(prunedPath);
+
+                        // also return some paths that go a little slower than max speed
+                        // in case the faster path would force an unwanted PSR or MASC check
+                        prunedPaths.addAll(PathDecorator.decoratePath(prunedPath));
+                        // Return some of the already-computed unit paths as well.
+                        prunedPaths.addAll(getPrecognition().getPathEnumerator()
+                              .getSimilarUnitPaths(mover.getId(), prunedPath));
+                    }
+                    result = prunedPaths;
+                    break;
+                }
+            }
+            return result;
+        } finally {
+            entityLock.unlock();
         }
     }
 
-    private void checkForDishonoredEnemies() {
+    /**
+     * Marks dishonored every player who attacked one of my units in a way the honor rules forbid this turn.
+     * Package-visible for testing.
+     */
+    void checkForDishonoredEnemies() {
         final StringBuilder msg = new StringBuilder("Checking for dishonored enemies.");
 
         try {
-            // If the Forced Withdrawal rule is not turned on, then it's a
-            // fight to the death anyway.
-            if (!getForcedWithdrawal()) {
-                msg.append("\n\tForced withdrawal turned off.");
-                return;
+            // With the Forced Withdrawal rule off it is a fight to the death, so fighting on while crippled or as a
+            // civilian is no dishonor. A unit a gamemaster ordered to withdraw is still protected, though.
+            final boolean judgesAttackers = getForcedWithdrawal();
+            if (!judgesAttackers) {
+                msg.append("\n\tForced withdrawal turned off; only ordered withdrawals are protected.");
             }
 
             for (final Entity mine : getEntitiesOwned()) {
@@ -3616,18 +4319,36 @@ public class Princess extends BotClient {
                     continue;
                 }
 
-                // Is my unit trying to withdraw as per forced withdrawal rules?
-                // shortcut: we already check for forced withdrawal above, so need to do that here
-                final boolean fleeing = crippledUnits.contains(mine.getId());
+                // Was my unit withdrawing under forced withdrawal when this turn began, and still protected? A unit
+                // that fired while withdrawing chose to fight, so shooting it is no dishonor (issue #9595).
+                final boolean fleeing = getForcedWithdrawalTracker().isProtected(mine.getId());
+                if (!fleeing && getMemory().isCrippled(mine.getId())) {
+                    msg.append("\n\t")
+                          .append(mine.getDisplayName())
+                          .append(" was attacked, but it gave up its protection by firing while withdrawing.");
+                }
 
                 for (final int id : attackedBy) {
                     final Entity entity = getGame().getEntity(id);
-                    if (null == entity) {
+                    if (entity == null) {
                         continue;
                     }
 
-                    if (getHonorUtil().isEnemyBroken(entity.getId(), entity.getOwnerId(), getForcedWithdrawal()) ||
-                          !entity.isMilitary()) {
+                    // Judged by how the attacker stood when it fired, not now: a unit crippled by the fire it
+                    // exchanged this turn fired as a healthy unit (issue #9867).
+                    boolean isAttackerBroken = getHonorUtil().wasEnemyBrokenWhenAttacking(entity.getId(),
+                          entity.getOwnerId());
+                    boolean isAttackerBrokenNow = getHonorUtil().isEnemyBroken(entity.getId(), entity.getOwnerId(),
+                          getForcedWithdrawal());
+                    boolean wasCrippledByThisTurnsFire = isAttackerBrokenNow && !isAttackerBroken;
+                    if (judgesAttackers && wasCrippledByThisTurnsFire) {
+                        msg.append("\n\t")
+                              .append(entity.getDisplayName())
+                              .append(" attacked me and is crippled now, but was not when it fired; no dishonor.");
+                    }
+                    boolean isAttackerCivilian = !entity.isMilitary();
+                    boolean hasAttackerFault = isAttackerBroken || isAttackerCivilian;
+                    if (judgesAttackers && hasAttackerFault) {
                         // If he'd just continued running, I would have let him
                         // go, but the bastard shot at me!
                         msg.append("\n\t")
@@ -3650,15 +4371,32 @@ public class Princess extends BotClient {
                               .append(mine.getDisplayName())
                               .append(").");
                         getHonorUtil().setEnemyDishonored(entity.getOwnerId());
-                        attackedWhileFleeing.add(mine.getId());
+                        getMemory().rememberAttackedWhileFleeing(mine.getId());
                     }
                 }
             }
         } finally {
             LOGGER.info(msg.toString());
-            // Keep clients informed of this bot's honor state (covers pirates and the forced-withdrawal-off case too).
-            sendDishonoredData();
         }
+    }
+
+    /**
+     * Saves which enemy units are broken now, so this turn's attacks are judged by how the attackers stood when they
+     * fired. Logs the saved units so a dishonor decision can be traced from the log.
+     */
+    private void rememberBrokenEnemiesAtDeclaration() {
+        getHonorUtil().rememberBrokenEnemiesAtDeclaration();
+        if (!getForcedWithdrawal()) {
+            return;
+        }
+        final List<String> brokenNames = new ArrayList<>();
+        for (final Entity entity : getEnemyEntities()) {
+            if (getHonorUtil().wasEnemyBrokenWhenAttacking(entity.getId(), entity.getOwnerId())) {
+                brokenNames.add(entity.getDisplayName());
+            }
+        }
+        LOGGER.info("[Honor] {} round {} {}: enemy units that dishonor their side by attacking: {}", getName(),
+              getGame().getCurrentRound(), getGame().getPhase(), brokenNames.isEmpty() ? "none" : brokenNames);
     }
 
     private void checkForBrokenEnemies() {
@@ -3688,13 +4426,17 @@ public class Princess extends BotClient {
         try {
             initialize();
             checkMorale();
-            unitBehaviorTracker.clear();
-            swarmContext.assignClusters(getEntitiesOwned());
-            enemyTracker.updateThreatAssessment(swarmContext.getCurrentCenter());
+            getUnitBehaviorTracker().clear();
+            // routes are planned before the first unit moves, not only after the phase
+            if (followsUnitOrders()) {
+                getUnitOrdersFollower().planRoutes();
+            }
+            getSwarmContext().assignClusters(getEntitiesOwned());
+            getEnemyTracker().updateThreatAssessment(getSwarmContext().getCurrentCenter());
             // reset strategic targets
             fireControlState.setAdditionalTargets(new ArrayList<>());
             for (final Coords strategicTarget : getStrategicBuildingTargets()) {
-                if (null == game.getBoard().getBuildingAt(strategicTarget)) {
+                if (game.getBoard().getBuildingAt(strategicTarget) == null) {
                     fireControlState.addAdditionalTarget(getAppropriateTarget(strategicTarget));
                     sendChat("No building to target in Hex " +
                           strategicTarget.toFriendlyString() +
@@ -3766,45 +4508,19 @@ public class Princess extends BotClient {
             checkForDishonoredEnemies();
             checkForBrokenEnemies();
             refreshCrippledUnits();
+            // Report after the withdrawing list is fresh, so clients tag and warn about the units this bot will treat
+            // as fleeing this turn. Covers pirates and the forced-withdrawal-off case too.
+            sendDishonoredData();
             initializePathRankers();
             fireControlState = new FireControlState();
             pathRankerState = new PathRankerState();
-            unitBehaviorTracker = new UnitBehavior();
+            getMemory().resetUnitBehaviorTracker();
             boardClusterTracker = new BoardClusterTracker();
 
             // Set up heat mapping
             initFriendlyHeatMap();
             initEnemyHeatMaps();
             initExperimentalFeatures();
-
-            // Pick up any turrets and add their buildings to the strategic targets list.
-            for (Board board : game.getBoards().values()) {
-                final Enumeration<IBuilding> buildings = board.getBuildings();
-                while (buildings.hasMoreElements()) {
-                    final IBuilding bldg = buildings.nextElement();
-                    final Enumeration<Coords> bldgCoords = bldg.getCoords();
-                    while (bldgCoords.hasMoreElements()) {
-                        final Coords coords = bldgCoords.nextElement();
-                        for (final Entity entity : game.getEntitiesVector(coords, board.getBoardId(), true)) {
-                            if (isEnemyGunEmplacement(entity, coords)) {
-                                getStrategicBuildingTargets().add(coords);
-
-                                sendChat("Building in Hex " +
-                                      coords.toFriendlyString() +
-                                      " designated target due to Gun Emplacement.", Level.INFO);
-                            }
-
-
-                            if (isEnemyBuildingEntity(entity, coords)) {
-                                getStrategicBuildingTargets().add(coords);
-                                sendChat("Building in Hex " +
-                                      coords.toFriendlyString() +
-                                      " designated target due to Building Entity.", Level.INFO);
-                            }
-                        }
-                    }
-                }
-            }
 
             initialized = true;
             BotGeometry.debugSelfTest(this);
@@ -3817,9 +4533,10 @@ public class Princess extends BotClient {
      * Initialize the experimental features.
      */
     private void initExperimentalFeatures() {
-        enemyTracker = new EnemyTracker(this);
+        getMemory().setEnemyTracker(new EnemyTracker(this));
         coverageValidator = new CoverageValidator(this);
-        swarmContext = new SwarmContext();
+        SwarmContext swarmContext = new SwarmContext();
+        getMemory().setSwarmContext(swarmContext);
         swarmCenterManager = new SwarmCenterManager(this);
         int quadrantSize = Math.min(getGame().getBoard().getWidth(), Math.min(getGame().getBoard().getHeight(), 11));
         swarmContext.initializeStrategicGoals(getGame().getBoard(), quadrantSize, quadrantSize);
@@ -3933,12 +4650,15 @@ public class Princess extends BotClient {
      * (and possibly others) to know about all the possible incoming Homing or IF attacks that could take advantage of
      * their TAGs, for later calculations.
      * <p>
+     * Supporters always come from the shooter's own side: our units when we fire the TAG, the visible enemy units when
+     * we estimate an enemy's TAG shot at us.</p>
+     * <p>
      * Steps are: 1. All relevant guidable attacks (within range of the target) are added to a list. 1a. All Homing
      * Weapons landing this turn are added to the list. 1b. All IF-capable, Semi-Guided, and Homing weapons that have
      * not yet fired but _could_ are added as well. 2. Each attacker-target location pair's expected homing/indirect
      * fire damage is cached for later re-use. 3. During the Indirect phase, when TAG attacks are announced, relevant
      * units can use this info to decide whether they want to TAG or reserve their activation for actual attacks. 4. All
-     * info is cleared at the start of the next turn.
+     * info is cleared at the start of each Targeting, Movement, Offboard and Firing phase.
      */
     public List<WeaponMounted> computeGuidedWeapons(Entity entityToFire, Coords location) {
         // Key cached entries to firing entity _and_ coordinates, as each shooter may have different targets and weapons
@@ -3964,30 +4684,30 @@ public class Princess extends BotClient {
             }
         }
 
-        // Next find all friendly Homing-weapon-havers, Indirect-Firers, and LG-Bombers within range.
-        for (Entity f : new HashSet<>(getEntitiesOwned())) {
-            if (f.equals(entityToFire)) {
-                continue; // This entity's weapons should not be considered for this calculation
+        // Next find the Homing-weapon-havers, Indirect-Firers, and LG-Bombers within range on the shooter's own side:
+        // our units when one of ours is the shooter, the visible enemy units when we estimate an enemy's TAG shot.
+        for (Entity supporter : new HashSet<>(getShootersSide(entityToFire))) {
+            if (supporter.equals(entityToFire) || supporter.isEnemyOf(entityToFire)) {
+                continue; // Neither the shooter's own weapons nor a hostile unit's weapons support this TAG
             }
             Set<WeaponMounted> candidateWeapons = new HashSet<>();
-            Coords fLoc = f.getPosition();
+            Coords supporterPosition = supporter.getPosition();
 
-            for (WeaponMounted m : f.getTotalWeaponList()) {
+            for (WeaponMounted weapon : supporter.getTotalWeaponList()) {
                 // Ignore weapons outside of viable long range; does not apply to bombs.
-                if (fLoc.distance(location) > m.getType().getLongRange() + f.getRunMP() && !m.isGroundBomb()) {
+                if (supporterPosition.distance(location) > weapon.getType().getLongRange() + supporter.getRunMP()
+                      && !weapon.isGroundBomb()) {
                     continue;
                 }
-                if (m.getType().hasIndirectFire() && !f.isAero()) {
+                if (weapon.getType().hasIndirectFire() && !supporter.isAero()) {
                     // Only care about ground IF weapons.
-                    candidateWeapons.add(m);
-                } else if (m.getLinked() != null && m.getLinked().isHomingAmmoInHomingMode()) {
-                    candidateWeapons.add(m);
-                } else if (m.isGroundBomb()) {
+                    candidateWeapons.add(weapon);
+                } else if (weapon.getLinked() != null && weapon.getLinked().isHomingAmmoInHomingMode()) {
+                    candidateWeapons.add(weapon);
+                } else if (weapon.isGroundBomb()) {
                     // Only care about Laser-Guided bombs here; Homing Arrow IV handled separately.
-                    if (((IBomber) f).getBombs()
-                          .stream()
-                          .anyMatch(b -> (b.getType()).getBombType() == BombTypeEnum.LG)) {
-                        candidateWeapons.add(m);
+                    if (hasLaserGuidedBomb((IBomber) supporter)) {
+                        candidateWeapons.add(weapon);
                     }
                 }
             }
@@ -4001,28 +4721,168 @@ public class Princess extends BotClient {
     }
 
     /**
-     * Load the list of units considered crippled at the time the bot was loaded or the beginning of the turn, whichever
-     * is the more recent.
+     * Returns the units that could follow up a TAG shot by the given shooter: our own units when the shooter is one
+     * of ours or an ally's, and the visible enemy units when the shooter is an enemy whose TAG shot at us we are
+     * estimating.
+     *
+     * @param shooter the unit firing the TAG
+     *
+     * @return the candidate supporting units on the shooter's side, possibly including the shooter itself
      */
-    public void refreshCrippledUnits() {
-        // if we're not following 'forced withdrawal' rules, there's no need for this
-        if (!getForcedWithdrawal()) {
-            return;
+    private List<Entity> getShootersSide(Entity shooter) {
+        Player shooterOwner = shooter.getOwner();
+        if ((shooterOwner != null) && shooterOwner.isEnemyOf(getLocalPlayer())) {
+            return getEnemyEntities();
         }
+        return getEntitiesOwned();
+    }
 
-        // this approach is a little bit inefficient, but the running time is only O(n) where n is the number
-        // of princess owned units, so it shouldn't be a big deal.
-        crippledUnits.clear();
-
-        for (Entity e : getEntitiesOwned()) {
-            if (e.isCrippled(true)) {
-                crippledUnits.add(e.getId());
+    /**
+     * @param bomber the bomb-carrying unit
+     *
+     * @return {@code true} if any of the unit's bombs is a laser-guided bomb
+     */
+    private static boolean hasLaserGuidedBomb(IBomber bomber) {
+        for (BombMounted bomb : bomber.getBombs()) {
+            if (bomb.getType().getBombType() == BombTypeEnum.LG) {
+                return true;
             }
         }
+        return false;
+    }
+
+    @Override
+    public void changePhase(GamePhase phase) {
+        // Before the phase's own setup runs, so nothing it computes is built on last phase's estimates.
+        if (isTagEstimateResetPhase(phase)) {
+            resetTagEstimateCaches(phase);
+        }
+        super.changePhase(phase);
+        if (phase.isLounge()) {
+            getForcedWithdrawalTracker().forgetWithdrawingUnits();
+        }
+    }
+
+    /**
+     * @return the tracker that decides which of this bot's units withdraw under Forced Withdrawal
+     */
+    public ForcedWithdrawalTracker getForcedWithdrawalTracker() {
+        if (forcedWithdrawalTracker == null) {
+            forcedWithdrawalTracker = new ForcedWithdrawalTracker(this);
+        }
+        return forcedWithdrawalTracker;
+    }
+
+    /**
+     * @return where the player has ordered the unit: "the NORTH edge" for an edge order, else its next waypoint, or
+     *       its routed formation leader's for a follower with no route of its own
+     */
+    private String describeOrderedDestination(Entity entity) {
+        Optional<CardinalEdge> orderedEdge = getUnitOrdersFollower().getOrderedEdge(entity);
+        if (orderedEdge.isPresent()) {
+            return Messages.getString("Princess.orders.edge", orderedEdge.get().name());
+        }
+        Optional<Entity> routedLeader = getUnitOrdersFollower().routedFormationLeader(entity);
+        if (!entity.getUnitOrders().hasRoute() && routedLeader.isPresent()) {
+            // a follower keeping to its leader's route over Forced Withdrawal names the leader's waypoint (#9524)
+            Entity leader = routedLeader.get();
+            return getUnitBehaviorTracker().getWaypointForEntity(leader)
+                  .map(waypoint -> getUnitOrdersFollower().navLabel(leader, waypoint)).orElse("?");
+        }
+        return getUnitBehaviorTracker().getWaypointForEntity(entity)
+              .map(waypoint -> getUnitOrdersFollower().navLabel(entity, waypoint)).orElse("?");
+    }
+
+    /**
+     * Tells the players that a crippled unit is heading for its waypoint instead of withdrawing, for a bot with the
+     * original waypoints (issue #9038).
+     */
+    private void reportFollowingWaypoint(Entity entity) {
+        Optional<Coords> waypoint = getUnitBehaviorTracker().getActiveWaypoint(entity, this);
+        if (waypoint.isEmpty()) {
+            return;
+        }
+        String message = Messages.getString("Princess.followingOrders", entity.getDisplayName(),
+              waypoint.get().toFriendlyString());
+        LOGGER.info("[BotOrders] {}", message);
+        sendChat(message, Level.ERROR);
+    }
+
+    /**
+     * @return how this bot reports on its units' orders
+     */
+    public OrdersRadio getOrdersRadio() {
+        if (ordersRadio == null) {
+            ordersRadio = new OrdersRadio(this);
+        }
+        return ordersRadio;
+    }
+
+    /**
+     * @return the helper that carries out the orders players give this bot's units
+     */
+    public UnitOrdersFollower getUnitOrdersFollower() {
+        if (unitOrdersFollower == null) {
+            unitOrdersFollower = new UnitOrdersFollower(this);
+        }
+        return unitOrdersFollower;
+    }
+
+    /**
+     * Load the list of units withdrawing under forced withdrawal at the time the bot was loaded or the beginning of the
+     * turn, whichever is the more recent. See {@link ForcedWithdrawalTracker#refreshWithdrawingUnits()}.
+     */
+    public void refreshCrippledUnits() {
+        getForcedWithdrawalTracker().refreshWithdrawingUnits();
+    }
+
+    /**
+     * Drops the buildings that were made targets because of a gun emplacement or building entity when that unit is no
+     * longer there to shoot at. Targets are picked before movement, and a turret can die before the firing phase:
+     * fire damage is rolled at the end of movement. Hexes the player named as strategic targets are always kept.
+     */
+    void dropEmptyTurretBuildingTargets() {
+        final FireControlState state = getFireControlState();
+        final List<Targetable> keptTargets = new ArrayList<>();
+        for (final Targetable target : state.getAdditionalTargets()) {
+            if (isEmptyTurretBuilding(target)) {
+                LOGGER.info("[TurretBuildings] Dropping building in hex {} as a target: no live enemy turret in it",
+                      target.getPosition().toFriendlyString());
+            } else {
+                LOGGER.info("[TurretBuildings] Keeping {} in hex {} as a target",
+                      target.getDisplayName(), target.getPosition().toFriendlyString());
+                keptTargets.add(target);
+            }
+        }
+        state.setAdditionalTargets(keptTargets);
+    }
+
+    /**
+     * @param target one of the bot's additional targets
+     *
+     * @return {@code true} if this is a building that is not a strategic target and holds no live enemy gun
+     *       emplacement or building entity
+     */
+    private boolean isEmptyTurretBuilding(final Targetable target) {
+        if (!(target instanceof BuildingTarget) || (target.getPosition() == null)) {
+            return false;
+        }
+        final Coords coords = target.getPosition();
+        if (getStrategicBuildingTargets().contains(coords)) {
+            return false;
+        }
+        for (final Entity entity : getGame().getEntitiesVector(coords, target.getBoardId(), true)) {
+            if (isEnemyGunEmplacement(entity, coords) || isEnemyBuildingEntity(entity, coords)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean isEnemyGunEmplacement(final Entity entity, final Coords coords) {
         return entity.hasETypeFlag(Entity.ETYPE_GUN_EMPLACEMENT) &&
+              !entity.isDestroyed() &&
+              !entity.isDoomed() &&
               !getBehaviorSettings().getIgnoredUnitTargets().contains(entity.getId()) &&
               entity.getOwner().isEnemyOf(getLocalPlayer()) &&
               !getStrategicBuildingTargets().contains(coords) &&
@@ -4031,6 +4891,8 @@ public class Princess extends BotClient {
 
     private boolean isEnemyBuildingEntity(final Entity entity, final Coords coords) {
         return entity.hasETypeFlag(Entity.ETYPE_BUILDING_ENTITY) &&
+              !entity.isDestroyed() &&
+              !entity.isDoomed() &&
               !getBehaviorSettings().getIgnoredUnitTargets().contains(entity.getId()) &&
               entity.getOwner().isEnemyOf(getLocalPlayer()) &&
               !getStrategicBuildingTargets().contains(coords) &&
@@ -4049,7 +4911,7 @@ public class Princess extends BotClient {
     @Override
     public synchronized void die() {
         super.die();
-        if (null != precognition) {
+        if (precognition != null) {
             precognition.signalDone();
             precognitionThread.interrupt();
         }
@@ -4065,9 +4927,21 @@ public class Princess extends BotClient {
      * retreat Guaranteed to return a cardinal edge or NONE.
      */
     CardinalEdge getHomeEdge(Entity entity) {
-        // if I am crippled and using forced withdrawal rules, my home edge is the "retreat" edge
-        if (entity.isCrippled(true) && getBehaviorSettings().isForcedWithdrawal()) {
+        // a player's edge order for this unit comes first, unless a gamemaster has ordered it to withdraw
+        if (followsUnitOrders()) {
+            Optional<CardinalEdge> orderedEdge = getUnitOrdersFollower().getOrderedEdge(entity);
+            if (orderedEdge.isPresent() && (entity.getForcedWithdrawalOrder() != ForcedWithdrawalOrder.WITHDRAW)) {
+                return orderedEdge.get();
+            }
+        }
+
+        // if I am withdrawing under forced withdrawal, my home edge is the "retreat" edge - unless the player has
+        // ordered the bot to flee toward an edge, which every unit follows, crippled or not (issue #9038)
+        if (getForcedWithdrawalTracker().isWithdrawing(entity) && !UnitBehavior.isFleeOrdered(this)) {
             if (getBehaviorSettings().getRetreatEdge() == CardinalEdge.NEAREST) {
+                if (entity.getPosition() == null) {
+                    return CardinalEdge.NONE;
+                }
                 return BoardUtilities.getClosestEdge(entity);
             } else {
                 return getBehaviorSettings().getRetreatEdge();
@@ -4139,17 +5013,28 @@ public class Princess extends BotClient {
         // Taken before refreshCrippledUnits folds in this turn's damage. Both checkForDishonoredEnemies and
         // updateReturnFirePermission judge this turn's attacks against who was visibly crippled when those
         // attacks were declared, not against who is crippled now.
-        final Set<Integer> unitsWithdrawingAtStartOfTurn = Set.copyOf(crippledUnits);
+        final Set<Integer> unitsWithdrawingAtStartOfTurn = getMemory().crippledUnitIds();
         checkForDishonoredEnemies();
         checkForBrokenEnemies();
+        // The next turn's attacks are judged against this view if it has no firing phase to take a fresher one. Not
+        // logged: the firing phase logs the view that normally applies, once per round.
+        getHonorUtil().rememberBrokenEnemiesAtDeclaration();
+        // After checkForDishonoredEnemies: attacks are declared at the same time, so an enemy shooting a unit in the
+        // same turn it first fires while withdrawing still shot a protected unit. Before sendDishonoredData, so
+        // clients stop tagging and warning about a unit that has given up its protection.
+        getForcedWithdrawalTracker().updateForfeitedProtection(unitsWithdrawingAtStartOfTurn);
         // refreshCrippledUnits should happen after checkForDishonoredEnemies, since checkForDishonoredEnemies
         // wants to examine the units that were considered crippled at the *beginning* of the turn and were attacked.
         refreshCrippledUnits();
+        // Report after the withdrawing list is fresh, so clients tag and warn about the units this bot will treat as
+        // fleeing next turn. Covers pirates and the forced-withdrawal-off case too.
+        sendDishonoredData();
         updateReturnFirePermission(unitsWithdrawingAtStartOfTurn);
         setAMSModes();
         updateEnemyHeatMaps();
         updateFriendlyHeatMap();
         updateExperimentalFeatures();
+        getMemory().forgetUnitsNoLongerInGame(getGame());
     }
 
     /**
@@ -4176,7 +5061,7 @@ public class Princess extends BotClient {
             if (!wasAlreadyWithdrawing || !wasAttackedThisTurn) {
                 continue;
             }
-            if (attackedWhileFleeing.add(ownedEntity.getId())) {
+            if (getMemory().rememberAttackedWhileFleeing(ownedEntity.getId())) {
                 LOGGER.info("[ForcedWithdrawal] {} was attacked while already crippled and withdrawing; may "
                       + "return fire from now on.", ownedEntity.getDisplayName());
             }
@@ -4190,6 +5075,8 @@ public class Princess extends BotClient {
     }
 
     private void updateSwarmContext() {
+        SwarmContext swarmContext = getSwarmContext();
+        EnemyTracker enemyTracker = getEnemyTracker();
         if (swarmContext == null || enemyTracker == null || coverageValidator == null || swarmCenterManager == null) {
             return;
         }
@@ -4231,12 +5118,27 @@ public class Princess extends BotClient {
     }
 
     /**
-     * Reports to the server which players this bot currently considers dishonored, so that clients can warn a human
-     * player before committing an action that would newly dishonor them. The reported set is fully resolved - it
+     * Reports to the server which players this bot currently considers dishonored, whether it follows Forced
+     * Withdrawal, and which of its units are withdrawing. Clients use it to tag withdrawing units and to warn a human
+     * player before committing an action that would newly dishonor them. The dishonored set is fully resolved - it
      * already accounts for pirates having no honor to give - so a receiving client only needs a membership test.
      */
     public void sendDishonoredData() {
-        send(new Packet(PacketCommand.PRINCESS_DISHONORED, resolveDishonoredPlayerIds()));
+        BotHonorReport report = buildHonorReport();
+        LOGGER.debug("[HonorNag] {} reports: forced withdrawal {}, withdrawing units {}, dishonored players {}",
+              getName(), report.followsForcedWithdrawal(), report.withdrawingUnitIds(),
+              report.dishonoredPlayerIds());
+        send(new Packet(PacketCommand.PRINCESS_DISHONORED, report));
+    }
+
+    /**
+     * @return this bot's honor report. The withdrawing units are the ones it will treat as fleeing when it judges the
+     *       coming turn's attacks, including units a gamemaster ordered to withdraw even when the bot itself ignores
+     *       Forced Withdrawal. Package-visible for testing.
+     */
+    BotHonorReport buildHonorReport() {
+        return new BotHonorReport(resolveDishonoredPlayerIds(), getForcedWithdrawal(),
+              getForcedWithdrawalTracker().withdrawingUnitIds());
     }
 
     /**
@@ -4260,7 +5162,7 @@ public class Princess extends BotClient {
 
     @Override
     protected void disconnected() {
-        if (null != precognition) {
+        if (precognition != null) {
             precognition.signalDone();
             precognitionThread.interrupt();
         }
@@ -4448,6 +5350,8 @@ public class Princess extends BotClient {
 
         final Entity movingEntity = path.getEntity();
         final Coords pathEndpoint = path.getFinalCoords();
+        final boolean carrierAirborne = AirborneDismountRules.isCarrierAirborne(movingEntity,
+              getGame().getBoard(path.getFinalBoardId()).getHex(pathEndpoint), path.getFinalElevation());
         Targetable closestEnemy = getPathRanker(movingEntity).findClosestEnemy(movingEntity,
               pathEndpoint,
               getGame(),
@@ -4455,7 +5359,7 @@ public class Princess extends BotClient {
 
         // if there are no enemies on the board, then we're not unloading anything.
         // infantry can't clear hexes, so let's not unload them for that purpose
-        if ((null == closestEnemy) || (closestEnemy.getTargetType() == Targetable.TYPE_HEX_CLEAR)) {
+        if ((closestEnemy == null) || (closestEnemy.getTargetType() == Targetable.TYPE_HEX_CLEAR)) {
             return;
         }
 
@@ -4472,6 +5376,11 @@ public class Princess extends BotClient {
                 // there's really no good reason for Princess to disconnect trailers.
                 // Let's skip those for now. We don't want to create a bogus 'unload' step for them anyhow.
                 if (loadedEntity.isTrailer() && loadedEntity.getTowedBy() != Entity.NONE) {
+                    continue;
+                }
+                // Only jump and VTOL infantry may leave a VTOL or WiGE that has not landed (TW p.225, errata v12.0)
+                if (carrierAirborne
+                      && !AirborneDismountRules.canDismountFromAirborneCarrier(getGame(), movingEntity, loadedEntity)) {
                     continue;
                 }
                 // favorable conditions include:
@@ -4532,7 +5441,7 @@ public class Princess extends BotClient {
         }
 
         // if there are no enemies on the board, then we're not launching anything.
-        if ((null == closestEnemy) || (closestEnemy.getTargetType() != Targetable.TYPE_ENTITY)) {
+        if ((closestEnemy == null) || (closestEnemy.getTargetType() != Targetable.TYPE_ENTITY)) {
             return;
         }
 
@@ -4585,7 +5494,7 @@ public class Princess extends BotClient {
                 shouldAbandon = true;
             }
             // Aero and no clearance to take off?  You guessed it: straight to Abandon!
-            if (aero.canTakeOffHorizontally() && (null != aero.hasRoomForHorizontalTakeOff())) {
+            if (aero.canTakeOffHorizontally() && (aero.hasRoomForHorizontalTakeOff() != null)) {
                 shouldAbandon = true;
             }
             // Effectively immobile Aerospace?  Believe it or not, Abandon!
@@ -4885,19 +5794,16 @@ public class Princess extends BotClient {
      * Get a list of all hot spots (positions of high activity) for opposing units
      */
     public List<Coords> getEnemyHotSpots() {
-        List<Coords> accumulatedHotSpots = new ArrayList<>();
-        for (HeatMap curMap : enemyHeatMaps) {
+        // A linked set drops duplicates without rescanning the list, and keeps the first-seen order
+        Set<Coords> accumulatedHotSpots = new LinkedHashSet<>();
+        for (HeatMap curMap : getMemory().getEnemyHeatMaps()) {
             List<Coords> mapHotSpots = curMap.getHotSpots();
             if (mapHotSpots != null) {
-                for (Coords curPosition : mapHotSpots) {
-                    if (!accumulatedHotSpots.contains(curPosition)) {
-                        accumulatedHotSpots.add(curPosition);
-                    }
-                }
+                accumulatedHotSpots.addAll(mapHotSpots);
             }
         }
 
-        return accumulatedHotSpots;
+        return new ArrayList<>(accumulatedHotSpots);
     }
 
     /**
@@ -4907,13 +5813,14 @@ public class Princess extends BotClient {
      */
     @Deprecated(since = "0.51.0", forRemoval = true)
     public Coords getFriendlyHotSpot() {
-        return friendlyHeatMap.getHotSpot();
+        return getMemory().getFriendlyHeatMap().getHotSpot();
     }
 
     /**
      * Get the nearest top-rated hot spot for friendly units
      */
     public Coords getFriendlyHotSpot(Coords testPosition) {
+        HeatMap friendlyHeatMap = getMemory().getFriendlyHeatMap();
         return friendlyHeatMap == null ? null : friendlyHeatMap.getHotSpot(testPosition, true);
     }
 
@@ -4921,7 +5828,7 @@ public class Princess extends BotClient {
      * Set up heat maps to track enemy unit positions over time
      */
     protected void initEnemyHeatMaps() {
-        enemyHeatMaps = new ArrayList<>();
+        List<HeatMap> enemyHeatMaps = new ArrayList<>();
         int princessTeamId = getGame().getTeamForPlayer(getLocalPlayer()).getId();
         for (Team curTeam : getGame().getTeams()) {
             if (curTeam.getId() != princessTeamId) {
@@ -4931,17 +5838,19 @@ public class Princess extends BotClient {
                 enemyHeatMaps.add(newMap);
             }
         }
+        getMemory().setEnemyHeatMaps(enemyHeatMaps);
     }
 
     /**
      * Set up heat map to track friendly units over time
      */
     protected void initFriendlyHeatMap() {
-        friendlyHeatMap = new HeatMap(getGame().getTeamForPlayer(getLocalPlayer()).getId());
+        HeatMap friendlyHeatMap = new HeatMap(getGame().getTeamForPlayer(getLocalPlayer()).getId());
         friendlyHeatMap.setMovementWeightValue(5);
         friendlyHeatMap.setMapTrimThreshold(0.6);
         friendlyHeatMap.setActivityDecay(-200);
         friendlyHeatMap.setIsTrackingFriendlyTeam(true);
+        getMemory().setFriendlyHeatMap(friendlyHeatMap);
     }
 
     /**
@@ -4955,7 +5864,7 @@ public class Princess extends BotClient {
               .collect(Collectors.toList());
 
         // Process entities into each heat map, then age it
-        for (HeatMap curMap : enemyHeatMaps) {
+        for (HeatMap curMap : getMemory().getEnemyHeatMaps()) {
             if (!trackedEntities.isEmpty()) {
                 curMap.updateTrackers(trackedEntities);
             }
@@ -4968,6 +5877,7 @@ public class Princess extends BotClient {
      * they move), then apply decay
      */
     protected void updateFriendlyHeatMap() {
+        HeatMap friendlyHeatMap = getMemory().getFriendlyHeatMap();
 
         List<Entity> trackedEntities = getGame().inGameTWEntities()
               .stream()
@@ -5000,8 +5910,9 @@ public class Princess extends BotClient {
      */
     void announceSpotting(final EntityAction spotAction, final Entity spotter) {
         if ((spotAction instanceof SpotAction spot) && !spotter.isHidden()) {
-            Entity target = getGame().getEntity(spot.getTargetId());
-            String targetName = (target != null) ? target.getShortName() : Integer.toString(spot.getTargetId());
+            Targetable target = spot.getTarget(getGame());
+            String targetName = (target instanceof Entity unit) ? unit.getShortName()
+                  : (target == null) ? Integer.toString(spot.getTargetId()) : target.getDisplayName();
             sendChat(Messages.getString("Princess.spotting", spotter.getShortName(), targetName), Level.INFO);
         }
     }
@@ -5022,11 +5933,11 @@ public class Princess extends BotClient {
     }
 
     public SwarmContext getSwarmContext() {
-        return swarmContext;
+        return getMemory().getSwarmContext();
     }
 
     public EnemyTracker getEnemyTracker() {
-        return enemyTracker;
+        return getMemory().getEnemyTracker();
     }
 
     public CoverageValidator getCoverageValidator() {
@@ -5040,17 +5951,19 @@ public class Princess extends BotClient {
 
     @Override
     protected void postMovementProcessing() {
-        for (var entity : getEntitiesOwned()) {
+        if (followsUnitOrders()) {
+            getUnitOrdersFollower().advanceRoutes();
+            return;
+        }
+        // the original waypoints: a unit within DISTANCE_TO_WAYPOINT of its first waypoint moves on to the next
+        for (Entity entity : getEntitiesOwned()) {
             if (entity.getPosition() == null) {
                 continue;
             }
-            var waypoint = getUnitBehaviorTracker().getWaypointForEntity(entity);
-            if (waypoint.isPresent()) {
-                var wp = waypoint.get();
-                if (wp.distance(entity.getPosition()) <= DISTANCE_TO_WAYPOINT) {
-                    LOGGER.debug("{} arrived at waypoint {}", entity.getDisplayName(), wp);
-                    getUnitBehaviorTracker().removeHeadWaypoint(entity);
-                }
+            Optional<Coords> waypoint = getUnitBehaviorTracker().getWaypointForEntity(entity);
+            if (waypoint.isPresent() && (waypoint.get().distance(entity.getPosition()) <= DISTANCE_TO_WAYPOINT)) {
+                LOGGER.debug("{} arrived at waypoint {}", entity.getDisplayName(), waypoint.get());
+                getUnitBehaviorTracker().removeHeadWaypoint(entity);
             }
         }
     }
@@ -5070,35 +5983,35 @@ public class Princess extends BotClient {
     	// then send the reveal command for that entity
     	if (getGame().getOptions().booleanOption(OptionsConstants.ADVANCED_HIDDEN_UNITS)) {
     		Entity target = getGame().getEntity(movedEntityID);
-    		
+
     		// if the target is not hostile/destroyed/abandoned/"broken", we don't bother considering it
     		// also, don't bother if the target can still move after this update
-    		if (target == null || target.isDestroyed() || target.isAbandoned() 
+    		if (target == null || target.isDestroyed() || target.isAbandoned()
     				|| (target.turnWasInterrupted() && !target.isDone())
     				|| !target.getOwner().isEnemyOf(getLocalPlayer())
     				|| getHonorUtil().isEnemyBroken(movedEntityID, target.getOwnerId(), getForcedWithdrawal())) {
     			return;
     		}
-    		
+
     		for (Entity shooter : getGame().getEntitiesVector()) {
     			// if the shooter is hidden, owned by me, on the board and not already activating
-                if (shooter.isHidden() && shooter.getOwnerId() == getLocalPlayerNumber() && 
-                		(shooter.getPosition() != null) && 
+                if (shooter.isHidden() && shooter.getOwnerId() == getLocalPlayerNumber() &&
+                		(shooter.getPosition() != null) &&
                 		(shooter.getHiddenActivationPhase() == GamePhase.UNKNOWN)) {
                 	final Map<WeaponMounted, Double> ammoConservation = calcAmmoConservation(shooter);
-                	
-                	double maxDamage = FireControl.getMaxDamageAtRange(shooter, 
+
+                	double maxDamage = FireControl.getMaxDamageAtRange(shooter,
                 			target.getPosition().distance(shooter.getPosition()), false, false);
-                	
+
                 	// if we're not going to do any damage, don't reveal
                 	if (maxDamage <= 0) {
                 		continue;
                 	}
-                	
+
                 	FiringPlan firingPlan = getFireControl(shooter).getBestFiringPlan(shooter, target, getGame(), ammoConservation);
-                	
+
                 	double percentage = firingPlan.getExpectedDamage() / maxDamage;
-                	
+
                 	// if the expected damage (% of max possible damage at that range)
                 	// is higher than our aggression value (e.g. aggression 7 means we tolerate 30%)
                 	// then reveal
@@ -5109,62 +6022,111 @@ public class Princess extends BotClient {
     		}
         }
     }
-    
+
     /**
      * Determines whether Princess should reroll initiative using the Tactical Genius special ability.
      *
-     * <p>The decision is based on:</p>
+     * <p>Initiative is won or lost by team rolls, so this compares Princess' team roll with the roll of every team
+     * holding an enemy player. Each player's own roll only orders the players within a team and says nothing about
+     * who won.</p>
      *
-     * <ul>
-     *   <li>Whether Tactical Genius is available to the player</li>
-     *   <li>Whether it has already been used this round</li>
-     *   <li>The probability that rerolling will improve the net initiative outcome against enemies</li>
-     * </ul>
+     * <p>Princess scores her team's roll as the enemy teams it beats minus the enemy teams that beat it. A reroll costs
+     * her nothing but the roll she has, so she rerolls whenever the score she can expect from a fresh 2d6 (plus her
+     * team's bonus) is higher than the score she has now. Against a single enemy that means a lost initiative is
+     * always rerolled, unless no fresh roll could even tie.</p>
      *
-     * <p>Princess will only reroll if currently losing more initiative comparisons than winning, and if the
-     * probability of improvement exceeds the configured threshold.</p>
+     * <p>Under individual initiative every unit rolls on its own, so there is no single team roll to judge and
+     * Princess does not reroll.</p>
      *
      * @return {@code true} if Tactical Genius should be used to reroll initiative
      */
     @Override
     protected boolean decideToRerollInitiative() {
         Player me = getLocalPlayer();
+        final Game currentGame = getGame();
 
-        if (!game.hasTacticalGenius(me) || rerolledInitiative) {
+        if (!currentGame.hasTacticalGenius(me) || rerolledInitiative) {
             return false;
         }
 
-        int myRoll = getLastInitiativeRoll(me);
-        List<Integer> enemyRolls = game.getPlayersList().stream()
-              .filter(p -> p != me && p.isEnemyOf(me))
-              .map(this::getLastInitiativeRoll)
-              .sorted()
-              .toList();
-
-        int winsNow = countWins(myRoll, enemyRolls);
-        int lossesNow = countLosses(myRoll, enemyRolls);
-
-        // We're only interested in rerolling if we're actually losing overall.
-        if (winsNow >= lossesNow) {
+        if (currentGame.getOptions().booleanOption(OptionsConstants.RPG_INDIVIDUAL_INITIATIVE)) {
+            LOGGER.info("[TacticalGenius] {}: individual initiative is on, no team roll to reroll", getName());
             return false;
         }
 
-        double pMajority = probabilityOfMajorityWinOnReroll(enemyRolls);
+        Team myTeam = currentGame.getTeamForPlayer(me);
+        if ((myTeam == null) || (myTeam.getInitiative().size() == 0)) {
+            LOGGER.info("[TacticalGenius] {}: no team initiative roll known, not rerolling", getName());
+            return false;
+        }
 
-        // Threshold can be tweaked; 0.5 = only reroll if it's more likely than not to help.
-        double THRESHOLD = 0.5;
-        return pMajority >= THRESHOLD;
+        InitiativeRoll myTeamRoll = myTeam.getInitiative();
+        int lastIndex = myTeamRoll.size() - 1;
+        int myRoll = myTeamRoll.getRoll(lastIndex);
+        int myBonus = myTeamRoll.getBonus(lastIndex);
+        List<Integer> enemyRolls = new ArrayList<>();
+        for (Team team : currentGame.getTeams()) {
+            if (!team.equals(myTeam) && isEnemyTeam(team, me) && (team.getInitiative().size() > 0)) {
+                enemyRolls.add(getLastInitiativeRoll(team.getInitiative()));
+            }
+        }
+
+        boolean reroll = shouldRerollInitiative(myRoll, myBonus, enemyRolls);
+        LOGGER.info("[TacticalGenius] {}: team total {} (bonus {}) vs enemy team totals {}: wins={} losses={} "
+                    + "score={} expected score on reroll={} reroll={}",
+              getName(), myRoll, myBonus, enemyRolls, countWins(myRoll, enemyRolls),
+              countLosses(myRoll, enemyRolls), initiativeScore(myRoll, enemyRolls),
+              expectedScoreOnReroll(myBonus, enemyRolls), reroll);
+        return reroll;
     }
 
     /**
-     * Retrieves the most recent initiative roll for the specified player.
+     * Decides whether a Tactical Genius reroll is worth spending, given the team initiative totals.
      *
-     * @param player the player whose initiative roll to retrieve
+     * @param myRoll     Princess' current team initiative total (dice plus bonus)
+     * @param myBonus    the bonus that will be added to a rerolled 2d6
+     * @param enemyRolls the initiative totals of the enemy teams
      *
-     * @return the player's last initiative roll value, or {@code 0} if no roll exists
+     * @return {@code true} only if the score Princess can expect from a reroll is higher than her current score
      */
-    private int getLastInitiativeRoll(Player player) {
-        InitiativeRoll roll = player.getInitiative();
+    static boolean shouldRerollInitiative(int myRoll, int myBonus, List<Integer> enemyRolls) {
+        // Compare in whole numbers (36ths) so an exactly equal expectation is never mistaken for a gain
+        return totalScoreOverAllRerolls(myBonus, enemyRolls) > (initiativeScore(myRoll, enemyRolls) * OUTCOMES_ON_2D6);
+    }
+
+    /**
+     * @param myRoll     an initiative total
+     * @param enemyRolls the initiative totals of the enemy teams
+     *
+     * @return the number of enemy teams the roll beats minus the number that beat it; a tie counts as neither
+     */
+    static int initiativeScore(int myRoll, List<Integer> enemyRolls) {
+        return countWins(myRoll, enemyRolls) - countLosses(myRoll, enemyRolls);
+    }
+
+    /**
+     * @return {@code true} if any player on the team is an enemy of the given player
+     */
+    private static boolean isEnemyTeam(Team team, Player localPlayer) {
+        if (team.isObserverTeam()) {
+            return false;
+        }
+        for (Player player : team.players()) {
+            if (player.isEnemyOf(localPlayer)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Retrieves the most recent total of an initiative roll sequence.
+     *
+     * @param roll the initiative roll sequence
+     *
+     * @return the last roll's total, or {@code 0} if no roll exists
+     */
+    private static int getLastInitiativeRoll(InitiativeRoll roll) {
         if (roll == null || roll.size() == 0) {
             return 0;
         }
@@ -5179,7 +6141,7 @@ public class Princess extends BotClient {
      *
      * @return the number of enemy rolls that are lower than myRoll
      */
-    private int countWins(int myRoll, List<Integer> enemyRolls) {
+    static int countWins(int myRoll, List<Integer> enemyRolls) {
         int wins = 0;
         for (int roll : enemyRolls) {
             if (myRoll > roll) {
@@ -5197,7 +6159,7 @@ public class Princess extends BotClient {
      *
      * @return the number of enemy rolls that are higher than myRoll
      */
-    private int countLosses(int myRoll, List<Integer> enemyRolls) {
+    static int countLosses(int myRoll, List<Integer> enemyRolls) {
         int losses = 0;
         for (int roll : enemyRolls) {
             if (myRoll < roll) {
@@ -5208,31 +6170,26 @@ public class Princess extends BotClient {
     }
 
     /**
-     * Calculates the probability that rerolling 2d6 initiative will result in beating more enemy rolls than lose to.
+     * Calculates the score Princess can expect if she rerolls: the average of {@link #initiativeScore} over every 2d6
+     * result, weighted by how likely each result is, with her team's bonus added to the dice.
      *
-     * <p>Uses the standard 2d6 probability distribution to determine favorable outcomes, where a favorable outcome
-     * is defined as winning more initiative comparisons than losing.</p>
+     * @param myBonus    the bonus added to the rerolled dice
+     * @param enemyRolls the initiative totals of the enemy teams
      *
-     * @param enemyRolls the list of enemy initiative rolls to compare against
-     *
-     * @return the probability (0.0 to 1.0) that a reroll will improve the net initiative outcome
+     * @return the expected score after a reroll, from minus the number of enemy teams to plus that number
      */
-    private double probabilityOfMajorityWinOnReroll(List<Integer> enemyRolls) {
-        // Number of ways to roll each total on 2d6
-        int[] ways = { 0, 0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1 };
+    static double expectedScoreOnReroll(int myBonus, List<Integer> enemyRolls) {
+        return (double) totalScoreOverAllRerolls(myBonus, enemyRolls) / OUTCOMES_ON_2D6;
+    }
 
-        int favorableOutcomes = 0;
-        int totalOutcomes = 36;
-
-        for (int myRoll = 2; myRoll <= 12; myRoll++) {
-            int wins = countWins(myRoll, enemyRolls);
-            int losses = countLosses(myRoll, enemyRolls);
-
-            if (wins > losses) {
-                favorableOutcomes += ways[myRoll];
-            }
+    /**
+     * @return the sum of {@link #initiativeScore} over all 36 ways two dice can fall, with the bonus added
+     */
+    private static int totalScoreOverAllRerolls(int myBonus, List<Integer> enemyRolls) {
+        int totalScore = 0;
+        for (int dice = 2; dice <= 12; dice++) {
+            totalScore += WAYS_TO_ROLL_ON_2D6[dice] * initiativeScore(dice + myBonus, enemyRolls);
         }
-
-        return (double) favorableOutcomes / totalOutcomes;
+        return totalScore;
     }
 }

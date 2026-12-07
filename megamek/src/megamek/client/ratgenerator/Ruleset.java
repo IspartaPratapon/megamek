@@ -41,13 +41,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.xml.parsers.DocumentBuilder;
 
+import jakarta.annotation.Nullable;
 import megamek.client.generator.RandomNameGenerator;
 import megamek.common.Configuration;
-import megamek.common.annotations.Nullable;
 import megamek.common.units.EntityWeightClass;
 import megamek.logging.MMLogger;
 import megamek.utilities.xml.MMXMLUtility;
@@ -159,6 +160,11 @@ public class Ruleset {
             return rulesets.get(faction);
         }
         FactionRecord fRec = RATGenerator.getInstance().getFaction(faction);
+        Ruleset canonicalRuleset = findCanonicalRuleset(faction, fRec, rulesets);
+        if (canonicalRuleset != null) {
+            logger.debug("findRuleset({}): alias of {}", faction, canonicalRuleset.getFaction());
+            return canonicalRuleset;
+        }
         /*
          * First check all parents without recursion. If none is found, do
          * a recursive check on all parents.
@@ -183,6 +189,33 @@ public class Ruleset {
         // to prevent barfing.
         logger.warn("findRuleset({}): no match in any parent - returning empty default ruleset", faction);
         return new Ruleset();
+    }
+
+    /**
+     * The ruleset of the faction a key is an alias of, when it has one.
+     *
+     * <p>A faction renamed across eras keeps its old keys as aliases: the Escorpion Imperio ({@code CEI}) and the
+     * Scorpion Empire ({@code SE}) are both Clan Goliath Scorpion ({@code CGS}). Looking up an alias returns the
+     * faction it stands for, so the lookup has to try that faction's own ruleset before its parents. Without this
+     * the Scorpion Empire skipped the Goliath Scorpion ruleset, which models its mixed Trinaries and Clusters, and
+     * fell through to the generic Clan one.</p>
+     *
+     * @param faction          the key that was asked for
+     * @param resolvedFaction  the faction record that key resolves to, or {@code null} when it resolves to none
+     * @param rulesetsByFaction the loaded rulesets, by faction key
+     *
+     * @return the resolved faction's ruleset, or {@code null} when the key is not an alias or that faction has none
+     */
+    static @Nullable Ruleset findCanonicalRuleset(String faction, @Nullable FactionRecord resolvedFaction,
+          Map<String, Ruleset> rulesetsByFaction) {
+        if (resolvedFaction == null) {
+            return null;
+        }
+        String canonicalKey = resolvedFaction.getKey();
+        if ((canonicalKey == null) || canonicalKey.equals(faction)) {
+            return null;
+        }
+        return rulesetsByFaction.get(canonicalKey);
     }
 
     @Deprecated(since = "0.51.0", forRemoval = true)
@@ -238,6 +271,12 @@ public class Ruleset {
     }
 
     public void processRoot(ForceDescriptor fd, ProgressListener l) {
+        // Covers the whole run, the transport and fighter passes included, not just the main unit draw.
+        if (fd.isSalvageExcludedInTree() && !UnitTable.isSalvageExcluded()) {
+            logger.info("[ForceGen][Salvage] {}: generating with no salvage", fd.getFaction());
+            UnitTable.runWithoutSalvage(() -> processRoot(fd, l));
+            return;
+        }
         logger.debug("[ForceGen][Weight] processRoot ENTER: faction={} echelon={} unitType={} rating={} " +
                     "weightClass={} ({})",
               fd.getFaction(), fd.getEchelon(), fd.getUnitType(), fd.getRating(),
@@ -247,6 +286,12 @@ public class Ruleset {
         // save the setting so it can be restored after assigning names
         String rngFaction = RandomNameGenerator.getInstance().getChosenFaction();
 
+        if (fd.getInfantryClass() != null) {
+            logger.info("[ForceGen][InfantryClass] processRoot: faction={} unitType={} infantryClass={} options={}",
+                  fd.getFaction(), fd.getUnitType(), fd.getInfantryClass(), fd.getFlags());
+        }
+        // Before the tree is built, so every node copies the pinned beast from its parent
+        BeastMountSelector.pinBeast(fd);
         buildForceTree(fd, l, PROGRESS_BUILD_TREE);
         // Capture the weight class the ruleset ROLLED for this force (the value that drove the
         // <weightTarget> selection) before recalcWeightClass() below overwrites it with the
@@ -264,10 +309,13 @@ public class Ruleset {
         // keeps what the ruleset rolled for it. A no-op for an empty mix.
         FormationMixReport formationAssignment = FormationBudgetAllocator.allocate(fd);
         fd.generateUnits(l, PROGRESS_GENERATE_UNITS);
+        // A slot the unit tables could not fill would otherwise get a commander below and show as a pilot with
+        // nothing to crew (and as an empty force in MekHQ).
+        fd.removeNodesWithoutUnits();
         // Count what survived rather than what was asked for: a formation can be assigned legally and still fail its
         // own requirements once units are drawn, at which point it reverts to an ordinary lance.
         fd.setFormationMixReport(FormationBudgetAllocator.tallyAchieved(fd, formationAssignment));
-        if (null != l) {
+        if (l != null) {
             l.updateProgress(0, "Finalizing formation");
         }
         fd.recalcWeightClass();
@@ -284,7 +332,7 @@ public class Ruleset {
         fd.assignCommanders();
         fd.assignPositions();
 
-        if (null != l) {
+        if (l != null) {
             l.updateProgress(PROGRESS_FINALIZE, "Finalizing formation");
         }
         // Stamp every node with a unique force id before loading entities, so the force strings
@@ -294,7 +342,7 @@ public class Ruleset {
         // fd.assignBloodnames();
 
         ForceDescriptor transports = fd.assignTransport();
-        if (null != transports) {
+        if (transports != null) {
             // Attach first so the transports' parent is set, then number and load them; their force
             // strings then correctly nest the transport force under the force it carries.
             fd.addAttached(transports);
@@ -310,7 +358,7 @@ public class Ruleset {
             transports.loadEntities(l, 0);
         }
 
-        if (null != l) {
+        if (l != null) {
             l.updateProgress(0, "Complete");
         }
 
@@ -474,7 +522,7 @@ public class Ruleset {
          * sub.assignBloodnames();
          * }
          */
-        if (count == 0 && null != l) {
+        if (count == 0 && l != null) {
             l.updateProgress(progress, "Building force tree");
         }
     }
@@ -509,6 +557,28 @@ public class Ruleset {
         return result;
     }
 
+    /**
+     * Returns every rating better than the given one in this ruleset's rating system, closest first. The counterpart
+     * of {@link #getRatingsAtOrWorseThan(String)} for the rare pick that may step up when nothing at or below the
+     * force's rating fits, such as a strict infantry class.
+     *
+     * @param rating the force's own equipment rating
+     *
+     * @return the better ratings, closest first; empty when the rating is the best or not part of this system
+     */
+    public List<String> getRatingsBetterThan(String rating) {
+        List<String> result = new ArrayList<>();
+        int ratingIndex = ratingSystem.indexOf(rating);
+        if (ratingIndex < 0) {
+            return result;
+        }
+        // RatingSystem values are ordered worst-to-best, so better ratings are higher indices.
+        for (int i = ratingIndex + 1; i < ratingSystem.vals.length; i++) {
+            result.add(ratingSystem.vals[i]);
+        }
+        return result;
+    }
+
     public Integer getDefaultUnitType(ForceDescriptor fd) {
         String def = defaults.getUnitType(fd);
         if (def != null) {
@@ -527,6 +597,28 @@ public class Ruleset {
 
     public TOCNode getTOCNode() {
         return toc;
+    }
+
+    /**
+     * The table of contents the Force Generator menus come from: this ruleset's own, or the nearest parent's when this
+     * one has none. A ruleset file with no {@code <toc>} still gets an empty one, so an empty table counts as none.
+     * Without that, the Calderon Protectorate (whose file only names the Taurian Concordat as its parent) offered no
+     * unit types or sizes at all.
+     *
+     * @param ruleset the ruleset to start from, or {@code null}
+     *
+     * @return the table of contents, or {@code null} when no ruleset in the chain has one
+     */
+    public static @Nullable TOCNode findTOCNode(@Nullable Ruleset ruleset) {
+        Ruleset current = ruleset;
+        while (current != null) {
+            TOCNode toc = current.getTOCNode();
+            if ((toc != null) && !toc.isEmpty()) {
+                return toc;
+            }
+            current = (current.getParent() == null) ? null : findRuleset(current.getParent());
+        }
+        return null;
     }
 
     public ForceNode findForceNode(ForceDescriptor fd) {

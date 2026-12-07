@@ -41,10 +41,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
+import jakarta.annotation.Nullable;
 import megamek.common.RulesRef;
 import megamek.common.SourceBookCode;
 import megamek.common.TechConstants;
-import megamek.common.annotations.Nullable;
 import megamek.common.equipment.ArmorType;
 import megamek.common.equipment.EquipmentType;
 import megamek.common.equipment.Mounted;
@@ -162,8 +162,7 @@ public final class UnitRulesRefUtil {
 
         addEquipmentRulesRefs(componentRulesRefs, mounted.getType());
         addMountedRulesRefs(componentRulesRefs, mounted.getLinked(), visitedMounts);
-        addMountedRulesRefs(componentRulesRefs, mounted.getLinkedBy(), visitedMounts);
-        addMountedRulesRefs(componentRulesRefs, mounted.getCrossLinkedBy(), visitedMounts);
+        mounted.getLinkedEquipment().forEach(linked -> addMountedRulesRefs(componentRulesRefs, linked, visitedMounts));
 
         if (mounted instanceof WeaponMounted bay) {
             bay.getBayWeapons().forEach(member -> addMountedRulesRefs(componentRulesRefs, member, visitedMounts));

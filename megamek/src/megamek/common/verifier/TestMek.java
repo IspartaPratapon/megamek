@@ -46,11 +46,12 @@ import java.util.Set;
 import java.util.Vector;
 import java.util.stream.Collectors;
 
+import jakarta.annotation.Nullable;
 import megamek.common.CriticalSlot;
 import megamek.common.MPCalculationSetting;
+import megamek.common.Messages;
 import megamek.common.SimpleTechLevel;
 import megamek.common.TechConstants;
-import megamek.common.annotations.Nullable;
 import megamek.common.equipment.*;
 import megamek.common.equipment.enums.MiscTypeFlag;
 import megamek.common.interfaces.ITechManager;
@@ -224,6 +225,8 @@ public class TestMek extends TestEntity {
     public double getWeightCockpit() {
         return switch (mek.getCockpitType()) {
             case Mek.COCKPIT_SMALL -> 2.0;
+            // IO:AE p.63: a ton lighter than the torso-mounted cockpit it is built on
+            case Mek.COCKPIT_VRRP -> 3.0;
             case Mek.COCKPIT_TORSO_MOUNTED,
                  Mek.COCKPIT_DUAL,
                  Mek.COCKPIT_SUPERHEAVY,
@@ -244,19 +247,7 @@ public class TestMek extends TestEntity {
     }
 
     public double getWeightGyro() {
-        double retVal = Math.ceil(engine.getRating() / 100.0f);
-        if (mek.getGyroType() == Mek.GYRO_XL) {
-            retVal /= 2;
-        } else if (mek.getGyroType() == Mek.GYRO_COMPACT) {
-            retVal *= 1.5;
-        } else if ((mek.getGyroType() == Mek.GYRO_HEAVY_DUTY)
-              || (mek.getGyroType() == Mek.GYRO_SUPERHEAVY)) {
-            retVal *= 2;
-        } else if (mek.getGyroType() == Mek.GYRO_NONE) {
-            retVal = 0;
-        }
-        retVal = ceil(retVal, getWeightCeilingGyro());
-        return retVal;
+        return ceil(mek.getGyroWeight(), getWeightCeilingGyro());
     }
 
     @Override
@@ -313,8 +304,7 @@ public class TestMek extends TestEntity {
     }
 
     public boolean isCockpitLocation(int location) {
-        if (mek.getCockpitType() == Mek.COCKPIT_TORSO_MOUNTED
-              || mek.getCockpitType() == Mek.COCKPIT_VRRP) {
+        if (mek.hasTorsoMountedCockpit()) {
             return location == Mek.LOC_CENTER_TORSO;
         }
         return location == Mek.LOC_HEAD;
@@ -622,10 +612,18 @@ public class TestMek extends TestEntity {
                 continue;
             }
             int locationTonnage = mek.getFrankenMekStructureTonnage(location);
+            // A superheavy Mek may use only superheavy structure, made for 105 to 200 tons, so superheavy and standard
+            // donors can't be mixed (IO:AE p. 155)
             if ((centerTorsoTonnage <= 100) && (locationTonnage > 100)) {
                 buff.append("The FrankenMek structure tonnage of ")
                       .append(mek.getLocationName(location))
                       .append(" exceeds 100 while the center torso is 100 tons or less\n");
+                illegal = true;
+            }
+            if ((centerTorsoTonnage > 100) && (locationTonnage <= 100)) {
+                buff.append("The FrankenMek structure tonnage of ")
+                      .append(mek.getLocationName(location))
+                      .append(" is 100 or less while the center torso is superheavy\n");
                 illegal = true;
             }
             if (mek.locationIsLeg(location)
@@ -1020,12 +1018,13 @@ public class TestMek extends TestEntity {
                 }
             }
 
-            if (m.getType().hasFlag(MiscType.F_TALON)) {
+            if (misc.hasFlag(MiscType.F_TALON) || misc.hasFlag(MiscType.F_JUMP_BOOSTER)) {
                 int slots = getMek().isSuperHeavy() ? 1 : 2;
                 for (int loc = 0; loc < mek.locations(); loc++) {
                     if (mek.locationIsLeg(loc) && countCriticalSlotsFromEquipInLocation(mek, m, loc) != slots) {
                         illegal = true;
-                        buff.append("Talons require ").append(slots).append(" critical slots in each leg.\n");
+                        buff.append(misc.getName()).append(" requires ").append(slots)
+                              .append(slots == 1 ? " critical slot" : " critical slots").append(" in each leg.\n");
                         break;
                     }
                 }
@@ -1057,6 +1056,8 @@ public class TestMek extends TestEntity {
                   || misc.hasFlag(MiscType.F_SCM)
                   || misc.hasFlag(MiscType.F_MASC)
                   || misc.hasFlag(MiscType.F_JUMP_JET)
+                  // IO:AE p. 156; the Mek Mechanical Jump Booster carries F_JUMP_BOOSTER
+                  || misc.hasFlag(MiscType.F_JUMP_BOOSTER)
                   || misc.hasFlag(MiscType.F_MECHANICAL_JUMP_BOOSTER)
                   || misc.hasFlag(MiscType.F_UMU)
                   || misc.hasFlag(MiscType.F_ACTUATOR_ENHANCEMENT_SYSTEM)
@@ -1125,7 +1126,7 @@ public class TestMek extends TestEntity {
             }
 
             if ((misc.hasFlag(MiscType.F_CHAIN_DRAPE_APRON) || misc.hasFlag(MiscType.F_CHAIN_DRAPE_PONCHO))
-                  && (mek.isQuadMek() || mek.getCockpitType() == Mek.COCKPIT_TORSO_MOUNTED)
+                  && (mek.isQuadMek() || mek.hasTorsoMountedCockpit())
             ) {
                 buff.append("Quad meks and meks with torso cockpits may only mount a chain drape as a Cape");
                 illegal = true;
@@ -1178,6 +1179,18 @@ public class TestMek extends TestEntity {
             // IO p.110: Interface cockpit cannot employ the Cramped Cockpit Design Quirk
             if (mek.hasQuirk(OptionsConstants.QUIRK_NEG_CRAMPED_COCKPIT)) {
                 buff.append("Interface cockpits may not use the Cramped Cockpit quirk.\n");
+                illegal = true;
+            }
+        }
+
+        // IO:AE p.63: a VRPP cockpit cannot employ the Cramped Cockpit or Rumble Seat Design Quirks
+        if (mek.hasVirtualRealityPilotingPod()) {
+            if (mek.hasQuirk(OptionsConstants.QUIRK_NEG_CRAMPED_COCKPIT)) {
+                buff.append(Messages.getString("TestMek.vrppCrampedCockpitQuirk")).append("\n");
+                illegal = true;
+            }
+            if (mek.hasQuirk(OptionsConstants.QUIRK_POS_RUMBLE_SEAT)) {
+                buff.append(Messages.getString("TestMek.vrppRumbleSeatQuirk")).append("\n");
                 illegal = true;
             }
         }
@@ -1542,7 +1555,7 @@ public class TestMek extends TestEntity {
         }
 
         if (mek.hasFullHeadEject()) {
-            if ((mek.getCockpitType() == Mek.COCKPIT_TORSO_MOUNTED)
+            if (mek.hasTorsoMountedCockpit()
                   || (mek.getCockpitType() == Mek.COCKPIT_COMMAND_CONSOLE)) {
                 buff.append("full head ejection system incompatible with cockpit type\n");
                 illegal = true;
@@ -1758,7 +1771,8 @@ public class TestMek extends TestEntity {
                 }
                 return false;
             }
-            if ((eq.hasFlag(MiscType.F_AP_POD) || eq.hasFlag(MiscType.F_TRACKS) || eq.hasFlag(MiscType.F_TALON))
+            if ((eq.hasFlag(MiscType.F_AP_POD) || eq.hasFlag(MiscType.F_TRACKS)
+                  || eq.hasFlag(MiscType.F_TALON) || eq.hasFlag(MiscType.F_JUMP_BOOSTER))
                   && !mek.locationIsLeg(location)) {
                 if (buffer != null) {
                     buffer.append(eq.getName()).append(" must be placed in a leg location.\n");

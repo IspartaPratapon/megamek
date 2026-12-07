@@ -193,8 +193,8 @@ public class PunchAttackAction extends PhysicalAttackAction {
             return "Target elevation not in range";
         }
 
-        // Prone 'Mechs can only be punched if they are one level higher than the attacker
-        // See BMM 7th Printing, Physical Attacks and Prone 'Mechs
+        // Prone 'Meks can only be punched if they are one level higher than the attacker
+        // See BMM 7th Printing, Physical Attacks and Prone 'Meks
         if ((target instanceof Entity) && ((Entity) target).isProne()) {
             int attackerLevel = attHex.getLevel() + ae.getElevation();
             if (targetElevation != attackerLevel + 1) {
@@ -322,7 +322,7 @@ public class PunchAttackAction extends PhysicalAttackAction {
         final boolean hasClaws = ((Mek) ae).hasClaw(armLoc);
         final boolean hasHandActuator = ae.hasSystem(Mek.ACTUATOR_HAND, armLoc);
         // Missing hand actuator is cumulative with missing lower arm actuator
-        if (!hasClaws && !ae.hasWorkingSystem(Mek.ACTUATOR_HAND, armLoc) 
+        if (!hasClaws && !ae.hasWorkingSystem(Mek.ACTUATOR_HAND, armLoc)
               && (((arm == PunchAttackAction.RIGHT) && !ae.hasQuirk(OptionsConstants.QUIRK_POS_BARREL_FIST_RA))
               || ((arm == PunchAttackAction.LEFT) && !ae.hasQuirk(OptionsConstants.QUIRK_POS_BARREL_FIST_LA)))) {
             toHit.addModifier(1, "Hand actuator missing or destroyed");
@@ -392,6 +392,15 @@ public class PunchAttackAction extends PhysicalAttackAction {
           boolean targetInfantry, boolean zweihandering) {
         final int armLoc = (arm == PunchAttackAction.RIGHT) ? Mek.LOC_RIGHT_ARM
               : Mek.LOC_LEFT_ARM;
+
+        /* Ordering is very important here. As per Core p.87/88.
+         * The Order is:
+         * 1) Base Value
+         * 2) Equipment modified (eg: TSM, Talons, Shield)
+         * 3) Actuator modifiers (eg: Destroyed actuators)
+         *
+         * Rounding applies for each step which divides unless otherwise noted.
+         */
         int damage = (int) Math.ceil(entity.getWeight() / 10.0);
 
         // Rules state tonnage/7 for claws
@@ -399,38 +408,47 @@ public class PunchAttackAction extends PhysicalAttackAction {
             damage = (int) Math.ceil(entity.getWeight() / 7.0);
         }
 
-        // Add Damage with a shield
+        // Add Damage with a shield to the base
         damage += Game.rulesManager.getRulesPhysical().getShieldDamageBoost(entity, armLoc);
-        
-        // CamOps, pg. 82
+
+        // CamOps, pg. 82 add damage to the base
         if (zweihandering) {
             damage += (int) Math.floor(entity.getWeight() / 10.0);
         }
 
-        float multiplier = 1.0f;
+        // add TSM
+        if (((Mek) entity).hasActiveTSM()) {
+            damage *= 2;
+        }
 
+        // Reduce by actuators
         if (!entity.hasWorkingSystem(Mek.ACTUATOR_UPPER_ARM, armLoc)) {
-            multiplier /= 2.0f;
+            damage = (int) Math.floor(damage / 2.0f);
         }
         if (!entity.hasWorkingSystem(Mek.ACTUATOR_LOWER_ARM, armLoc)) {
-            multiplier /= 2.0f;
+            damage = (int) Math.floor(damage / 2.0f);
         }
+        // Should be no punching with a bad shoulder, but just in case
         if (!entity.hasWorkingSystem(Mek.ACTUATOR_SHOULDER, armLoc)) {
-            damage = 0;
+            return 0;
         }
-        if (((Mek) entity).hasActiveTSM()) {
-            multiplier *= 2.0f;
-        }
-        int toReturn = (int) Math.floor(damage * multiplier)
-              + entity.modifyPhysicalDamageForMeleeSpecialist();
-        // underwater damage is half, round up (see bug 1110692)
+
+        // underwater damage is half, round down Core p.77
         if (entity.getLocationStatus(armLoc) == ILocationExposureStatus.WET) {
-            toReturn = (int) Math.ceil(toReturn * 0.5f);
+            damage = (int) Math.floor(damage / 2.0f);
         }
+
         if (targetInfantry) {
-            toReturn = Math.max(1, toReturn / 10);
+            damage = (int) Math.ceil(damage / 10.0f);
         }
-        return toReturn;
+
+        // Minimum amount
+        damage = Math.max(1, damage);
+
+        // Melee specialist adds 1 damage to all melee attacks.
+        damage += entity.modifyPhysicalDamageForMeleeSpecialist();
+
+        return damage;
     }
 
     @Override

@@ -484,7 +484,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
             mp = Math.max(0, mp - getCargoMpReduction(this));
         }
 
-        if ((null != game) && !mpCalculationSetting.ignoreWeather()) {
+        if ((game != null) && !mpCalculationSetting.ignoreWeather()) {
             PlanetaryConditions conditions = game.getPlanetaryConditions();
             int weatherMod = conditions.getMovementMods(this);
             mp = Math.max(mp + weatherMod, 0);
@@ -810,7 +810,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
     @Override
     public void autoSetCapArmor() {
         double divisor = 10.0;
-        if ((null != game) && gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
+        if ((game != null) && gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
             divisor = 1.0;
         }
         capitalArmor_orig = (int) Math.round(getTotalOArmor() / divisor);
@@ -820,7 +820,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
     @Override
     public void autoSetFatalThresh() {
         int baseThresh = 2;
-        if ((null != game) && gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
+        if ((game != null) && gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
             baseThresh = 20;
         }
         fatalThresh = Math.max(baseThresh, (int) Math.ceil(capitalArmor / 4.0));
@@ -1733,7 +1733,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
     @Override
     public int getThresh(int loc) {
         if (isCapitalFighter()) {
-            if ((null != game) && gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
+            if ((game != null) && gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
                 if (gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_VARIABLE_DAMAGE_THRESH)) {
                     return (int) Math.round(getCapArmor() / 40.0) + 1;
                 } else {
@@ -2596,6 +2596,11 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
 
     @Override
     public boolean isDmgHeavy() {
+        return isDmgHeavy(true);
+    }
+
+    @Override
+    public boolean isDmgHeavy(boolean checkCrew) {
         double armorPercent = getArmorRemainingPercent();
         if ((armorPercent <= 0.33) && (armorPercent != IArmorState.ARMOR_NA)) {
             LOGGER.debug("{} Heavily Damaged: Armour Remaining percent of {} is less than or equal to 0.33.",
@@ -2607,7 +2612,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
                   getDisplayName(),
                   getInternalRemainingPercent());
             return true;
-        } else if ((getCrew() != null) && (getCrew().getHits() == 3)) {
+        } else if (checkCrew && (getCrew() != null) && (getCrew().getHits() == 3)) {
             LOGGER.debug("{} Moderately Damaged: The crew has taken a minimum of three hits.", getDisplayName());
             return true;
         }
@@ -2630,6 +2635,11 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
 
     @Override
     public boolean isDmgModerate() {
+        return isDmgModerate(true);
+    }
+
+    @Override
+    public boolean isDmgModerate(boolean checkCrew) {
         double armorPercent = getArmorRemainingPercent();
         if ((armorPercent <= 0.5) && (armorPercent != IArmorState.ARMOR_NA)) {
             LOGGER.debug("{} Moderately Damaged: Armour Remaining percent of {} is less than or equal to 0.50.",
@@ -2641,7 +2651,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
                   getDisplayName(),
                   getInternalRemainingPercent());
             return true;
-        } else if ((getCrew() != null) && (getCrew().getHits() == 2)) {
+        } else if (checkCrew && (getCrew() != null) && (getCrew().getHits() == 2)) {
             LOGGER.debug("{} Moderately Damaged: The crew has taken a minimum of two hits.", getDisplayName());
             return true;
         }
@@ -2663,6 +2673,11 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
 
     @Override
     public boolean isDmgLight() {
+        return isDmgLight(true);
+    }
+
+    @Override
+    public boolean isDmgLight(boolean checkCrew) {
         double armorPercent = getArmorRemainingPercent();
         if ((armorPercent <= 0.75) && (armorPercent != IArmorState.ARMOR_NA)) {
             LOGGER.debug("{} Lightly Damaged: Armour Remaining percent of {} is less than or equal to 0.75.",
@@ -2674,7 +2689,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
                   getDisplayName(),
                   getInternalRemainingPercent());
             return true;
-        } else if ((getCrew() != null) && (getCrew().getHits() == 1)) {
+        } else if (checkCrew && (getCrew() != null) && (getCrew().getHits() == 1)) {
             LOGGER.debug("{} Lightly Damaged: The crew has taken a minimum of one hit.", getDisplayName());
             return true;
         }
@@ -2697,12 +2712,12 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
     @Override
     public boolean canSpot() {
         // per a recent ruling on the official forums, aero units can't spot
-        // for indirect LRM fire, unless they have a recon cam, an infrared or
-        // hyperspace imager, or a high-res imager and it's not night
+        // for indirect LRM fire, unless they have an infrared or hyperspectral
+        // imager, or a high-res imager and it's not night. A Recon Camera spots
+        // through its own roll instead (ReconCameraRules, TO:AUE p.150)
         boolean hiresLighted = hasWorkingMisc(MiscType.F_HIRES_IMAGER) &&
               game.getPlanetaryConditions().getLight().isDayOrDusk();
         return !isAirborne() ||
-              hasWorkingMisc(MiscType.F_RECON_CAMERA) ||
               hasWorkingMisc(MiscType.F_INFRARED_IMAGER) ||
               hasWorkingMisc(MiscType.F_HYPERSPECTRAL_IMAGER) ||
               hiresLighted;
@@ -2731,7 +2746,7 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
         // Move on to actual damage...
         int damage = getCap0Armor() - getCapArmor();
         // Fix for #587. Only multiply if Aero Sanity is off
-        if ((null != game) && !gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
+        if ((game != null) && !gameOptions().booleanOption(OptionsConstants.ADVANCED_AERO_RULES_AERO_SANITY)) {
             damage *= 10;
         }
         damage -= dealt; // We already dealt a bunch of damage, move on.
@@ -3144,6 +3159,27 @@ public abstract class Aero extends Entity implements IAero, IBomber, ActiveHeatS
     @Override
     public void setEnginesLostRound(int enginesLostRound) {
         this.enginesLostRound = enginesLostRound;
+    }
+
+    @Override
+    public void clearGameState() {
+        super.clearGameState();
+        // Back to the flight mode and altitude every aerospace unit starts a game with
+        setMovementMode(isSpheroid() ? EntityMovementMode.SPHEROID : EntityMovementMode.AERODYNE);
+        setAltitude(5);
+        setCurrentVelocity(0);
+        setNextVelocity(0);
+        outControl = false;
+        outCtrlHeat = false;
+        randomMove = false;
+        rolled = false;
+        // The round refers to the last game; engines that are still destroyed count as lost before this game starts,
+        // and repaired ones as not lost at all
+        enginesLostRound = (engineHits >= getMaxEngineHits()) ? 0 : Integer.MAX_VALUE;
+        // Crew hits already taken this battle, an ejection under way and altitude still to lose refer to the last game
+        ignoredCrewHits = 0;
+        ejecting = false;
+        altLoss = 0;
     }
 
     @Override

@@ -38,11 +38,11 @@ import java.io.Serial;
 import java.util.Vector;
 
 import megamek.common.Hex;
-import megamek.common.HitData;
 import megamek.common.Report;
 import megamek.common.ToHitData;
 import megamek.common.actions.WeaponAttackAction;
 import megamek.common.compute.ComputeSideTable;
+import megamek.common.enums.HitDamageType;
 import megamek.common.equipment.AmmoType;
 import megamek.common.game.Game;
 import megamek.common.loaders.EntityLoadingException;
@@ -62,17 +62,14 @@ public class ACAPHandler extends ACWeaponHandler {
     public ACAPHandler(ToHitData toHitData, WeaponAttackAction weaponAttackAction, Game game,
           TWGameManager twGameManager) throws EntityLoadingException {
         super(toHitData, weaponAttackAction, game, twGameManager);
-        generalDamageType = HitData.DAMAGE_ARMOR_PIERCING;
+        generalDamageType = HitDamageType.DAMAGE_ARMOR_PIERCING;
     }
 
     @Override
     protected void handleEntityDamage(Entity entityTarget, Vector<Report> vPhaseReport, IBuilding bldg, int hits,
           int nCluster, int bldgAbsorbs) {
         AmmoType ammoType = (AmmoType) weapon.getLinked().getType();
-        HitData hit = entityTarget.rollHitLocation(toHit.getHitTable(), toHit.getSideTable(),
-              weaponAttackAction.getAimedLocation(), weaponAttackAction.getAimingMode(), toHit.getCover());
-        hit.setGeneralDamageType(generalDamageType);
-        hit.setAttackerId(getAttackerId());
+        initHit(entityTarget);
         if (entityTarget.removePartialCoverHits(hit.getLocation(), toHit.getCover(),
               ComputeSideTable.sideTable(attackingEntity, entityTarget, weapon.getCalledShot().getCall()))) {
             // Weapon strikes Partial Cover.

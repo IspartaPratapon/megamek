@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.clientGUI.GUIPreferences;
 import megamek.client.ui.clientGUI.boardview.BoardView;
 import megamek.client.ui.tileset.MekTileset.MekEntry;
@@ -57,7 +58,6 @@ import megamek.client.ui.util.RotateFilter;
 import megamek.common.Configuration;
 import megamek.common.Hex;
 import megamek.common.Player;
-import megamek.common.annotations.Nullable;
 import megamek.common.battlefieldSupport.BattlefieldSupportAsset;
 import megamek.common.equipment.Minefield;
 import megamek.common.game.Game;
@@ -162,6 +162,18 @@ public class TilesetManager implements IPreferenceChangeListener {
         }
         PreferenceManager.getClientPreferences().addPreferenceChangeListener(this);
         GUIPreferences.getInstance().addPreferenceChangeListener(this);
+    }
+
+    /**
+     * Stops listening to the shared preference stores. Call this when the owner of this manager is torn down.
+     *
+     * <p>Both preference stores live for the whole application, so while this manager stays registered with them it
+     * cannot be collected, and neither can the game and the image caches it holds. In MekHQ, which runs many battles in
+     * one session, every finished battle used to stay in memory this way (issue #9789).</p>
+     */
+    public void dispose() {
+        PreferenceManager.getClientPreferences().removePreferenceChangeListener(this);
+        GUIPreferences.getInstance().removePreferenceChangeListener(this);
     }
 
     /** React to changes in the settings. */

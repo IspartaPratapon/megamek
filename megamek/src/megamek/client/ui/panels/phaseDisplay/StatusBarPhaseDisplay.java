@@ -58,6 +58,7 @@ import javax.swing.SwingConstants;
 import javax.swing.ToolTipManager;
 import javax.swing.border.EmptyBorder;
 
+import jakarta.annotation.Nullable;
 import megamek.client.AbstractClient;
 import megamek.client.ui.GBC;
 import megamek.client.ui.Messages;
@@ -73,7 +74,6 @@ import megamek.client.ui.widget.SkinSpecification;
 import megamek.client.ui.widget.SkinXMLHandler;
 import megamek.common.KeyBindParser;
 import megamek.common.Player;
-import megamek.common.annotations.Nullable;
 import megamek.common.game.Game;
 import megamek.common.game.IGame;
 import megamek.common.interfaces.PlayerTurn;
@@ -345,7 +345,9 @@ public abstract class StatusBarPhaseDisplay extends AbstractPhaseDisplay
     }
 
     public void startTimer() {
-        turnTimer = TurnTimer.init(this, clientGUI.getClient());
+        if (turnTimer == null) {
+            turnTimer = TurnTimer.init(this, clientGUI.getClient());
+        }
     }
 
     public void stopTimer() {
@@ -353,6 +355,15 @@ public abstract class StatusBarPhaseDisplay extends AbstractPhaseDisplay
             turnTimer.stopTimer();
             turnTimer = null;
         }
+    }
+
+    /**
+     * Stops listening to the GUI preferences and key bindings. Both live for the whole application, so while this
+     * display stays registered there it keeps its game window and game in memory (issue #9789).
+     */
+    public void removePreferenceListeners() {
+        GUIP.removePreferenceChangeListener(this);
+        KeyBindParser.removePreferenceChangeListener(this);
     }
 
     public void extendTimer() {

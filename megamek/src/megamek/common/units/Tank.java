@@ -44,9 +44,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Vector;
 
+import jakarta.annotation.Nullable;
 import megamek.client.ui.clientGUI.calculationReport.CalculationReport;
 import megamek.common.*;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleArmor.BattleArmorHandlesTank;
 import megamek.common.bays.BattleArmorBay;
 import megamek.common.bays.Bay;
@@ -104,6 +104,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
     private int m_nTurretOffset = 0;
     private int m_nDualTurretOffset = 0;
     private int m_nStunnedTurns = 0;
+    private boolean crashedThisTurn = false;
     private boolean immobilized = false;
     private boolean markForImmobilize = false;
     private int burningLocations = 0;
@@ -215,6 +216,10 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
             return LOCATION_NAMES_DUAL_TURRET;
         }
         return LOCATION_NAMES;
+    }
+
+    protected int getLocRear() {
+        return LOC_REAR;
     }
 
     public int getLocTurret() {
@@ -399,7 +404,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
             mp = Math.max(0, mp - getCargoMpReduction(this));
         }
 
-        if (!mpCalculationSetting.ignoreWeather() && (null != game)) {
+        if (!mpCalculationSetting.ignoreWeather() && (game != null)) {
             PlanetaryConditions conditions = game.getPlanetaryConditions();
             int weatherMod = conditions.getMovementMods(this);
             mp = Math.max(mp + weatherMod, 0);
@@ -438,7 +443,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
         }
 
         // If the unit is towing trailers, the load slows it down (TM, Tractors).
-        if (!mpCalculationSetting.ignoreCargo() && (null != game) && !getAllTowedUnits().isEmpty()) {
+        if (!mpCalculationSetting.ignoreCargo() && (game != null) && !getAllTowedUnits().isEmpty()) {
             double trailerWeight = 0;
             for (int id : getAllTowedUnits()) {
                 Entity towedUnit = game.getEntity(id);
@@ -716,7 +721,10 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
     @Override
     public boolean isImmobile(boolean checkCrew) {
         if (isActiveOption(OptionsConstants.ADVANCED_GROUND_MOVEMENT_UNOFF_NO_IMMOBILE_VEHICLES)) {
-            return super.isImmobile(checkCrew);
+            // The option waives the immobile penalty for drive and engine damage only. A vehicle whose crew was
+            // killed (a carcass) is immobile whatever the motive state, TW p.194.
+            boolean isCrewKilled = checkCrew && isCarcass();
+            return isCrewKilled || super.isImmobile(checkCrew);
         }
 
         if (isTrailer()) {
@@ -884,22 +892,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
                           (hex.terrainLevel(Terrains.GEYSER) == 2);
                 }
             case HOVER:
-                if (isCrossCountry && !isSuperHeavy()) {
-                    return (hex.terrainLevel(Terrains.MAGMA) > 1);
-                }
-
-                if (!isSuperHeavy()) {
-                    return (hex.containsTerrain(Terrains.WOODS) && !hexHasRoad && !scoutBikeIntoLightWoods) ||
-                          (hex.containsTerrain(Terrains.JUNGLE) && !hexHasRoad) ||
-                          (hex.terrainLevel(Terrains.MAGMA) > 1) ||
-                          ((hex.terrainLevel(Terrains.ROUGH) > 1) && !hexHasRoad) ||
-                          ((hex.terrainLevel(Terrains.RUBBLE) > 5) && !hexHasRoad);
-                } else {
-                    return (hex.containsTerrain(Terrains.WOODS) && !hexHasRoad) ||
-                          (hex.containsTerrain(Terrains.JUNGLE) && !hexHasRoad) ||
-                          (hex.terrainLevel(Terrains.MAGMA) > 1);
-                }
-
+                return isHoverTerrainProhibited(hex);
             case NAVAL:
             case HYDROFOIL:
                 // Can only deploy under a bridge if there is sufficient clearance.
@@ -916,14 +909,54 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
                 }
                 return (hex.terrainLevel(Terrains.WATER) <= 0);
             case WIGE:
-                return isLocationProhibitedWiGE(c, currElevation);
+                return isLocationProhibitedWiGE(hex, currElevation);
             default:
                 return false;
         }
     }
 
-    public boolean isLocationProhibitedWiGE(Coords c, int currElevation) {
-        Hex hex = game.getBoard().getHex(c);
+    /**
+     * Returns whether a hovercraft is barred from the given hex. A grounded WiGE uses these same restrictions (TW
+     * p.55), so this is kept apart from the movement mode switch for {@link #isLocationProhibitedWiGE(Hex, int)}.
+     *
+     * @param hex the hex to test
+     *
+     * @return {@code true} if a hovercraft may not enter the hex
+     */
+    private boolean isHoverTerrainProhibited(Hex hex) {
+        boolean hexHasRoad = hex.containsTerrain(Terrains.ROAD);
+        if (hasAbility(OptionsConstants.PILOT_CROSS_COUNTRY) && !isSuperHeavy()) {
+            return (hex.terrainLevel(Terrains.MAGMA) > 1);
+        }
+
+        if (!isSuperHeavy()) {
+            boolean scoutBikeIntoLightWoods = (hex.terrainLevel(Terrains.WOODS) == 1) &&
+                  hasQuirk(OptionsConstants.QUIRK_POS_SCOUT_BIKE);
+            return (hex.containsTerrain(Terrains.WOODS) && !hexHasRoad && !scoutBikeIntoLightWoods) ||
+                  (hex.containsTerrain(Terrains.JUNGLE) && !hexHasRoad) ||
+                  (hex.terrainLevel(Terrains.MAGMA) > 1) ||
+                  ((hex.terrainLevel(Terrains.ROUGH) > 1) && !hexHasRoad) ||
+                  ((hex.terrainLevel(Terrains.RUBBLE) > 5) && !hexHasRoad);
+        } else {
+            return (hex.containsTerrain(Terrains.WOODS) && !hexHasRoad) ||
+                  (hex.containsTerrain(Terrains.JUNGLE) && !hexHasRoad) ||
+                  (hex.terrainLevel(Terrains.MAGMA) > 1);
+        }
+    }
+
+    /**
+     * Returns whether a WiGE, combat or support vehicle, is barred from the given hex at the given elevation. Some
+     * terrain bars it whether airborne or grounded: a building hex at or below the roof (WiGEs cannot enter a
+     * building, TW errata p.168), industrial terrain, and woods or jungle below the canopy unless it follows a road
+     * (TW p.55). A grounded WiGE (elevation 0) is also a hover vehicle for terrain restrictions (TW p.55), so it is
+     * kept out of liquid magma, ultra-rough and ultra-rubble just as a hovercraft is.
+     *
+     * @param hex           the hex to test, taken from the board being tested
+     * @param currElevation the WiGE's elevation in that hex
+     *
+     * @return {@code true} if the WiGE may not be in the hex at that elevation
+     */
+    protected boolean isLocationProhibitedWiGE(Hex hex, int currElevation) {
         if (hex.containsAnyTerrainOf(Terrains.IMPASSABLE, Terrains.SPACE, Terrains.SKY)) {
             return true;
         }
@@ -932,7 +965,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
             return true;
         }
 
-        if (hex.containsTerrain(Terrains.BUILDING) && (currElevation < hex.terrainLevel(Terrains.BLDG_ELEV))) {
+        if (hex.containsTerrain(Terrains.BUILDING) && (currElevation <= hex.terrainLevel(Terrains.BLDG_ELEV))) {
             return true;
         }
 
@@ -940,7 +973,11 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
             return true;
         }
 
-        return hex.hasVegetation() && !hex.containsTerrain(Terrains.ROAD) && (currElevation <= hex.vegetationCeiling());
+        if (hex.hasVegetation() && !hex.containsTerrain(Terrains.ROAD) && (currElevation <= hex.vegetationCeiling())) {
+            return true;
+        }
+
+        return (currElevation == 0) && isHoverTerrainProhibited(hex);
     }
 
     public void lockTurret(int turret) {
@@ -982,6 +1019,50 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
 
     public int getStunnedTurns() {
         return m_nStunnedTurns;
+    }
+
+    /**
+     * @return {@code true} if this VTOL or WiGE crashed this turn, after a sideslip or a landing, and so may not
+     *       attack (TW p.68)
+     */
+    public boolean hasCrashedThisTurn() {
+        return crashedThisTurn;
+    }
+
+    /**
+     * @param crashedThisTurn {@code true} when this VTOL or WiGE crashes after a sideslip or a landing (TW p.68)
+     */
+    public void setCrashedThisTurn(boolean crashedThisTurn) {
+        this.crashedThisTurn = crashedThisTurn;
+    }
+
+    /**
+     * Returns whether this VTOL or WiGE can land in the given hex. A WiGE may only land in clear or paved hexes, and
+     * treats water as clear (TW p.55, errata v12.0); a VTOL may land in clear or paved hexes, or on a building roof
+     * (TW p.54). A road or bridge counts as paved. Landing anywhere else is a crash (TW p.68).
+     *
+     * @param hex the hex to land in
+     *
+     * @return {@code true} if the vehicle can land in the hex
+     */
+    public boolean canLandIn(Hex hex) {
+        if (hex.isClearForTakeoff()) {
+            return true;
+        }
+        if (getMovementMode() == EntityMovementMode.WIGE) {
+            return hex.containsTerrain(Terrains.WATER);
+        }
+        return hex.containsTerrain(Terrains.BLDG_ELEV);
+    }
+
+    @Override
+    public boolean isEligibleForFiring() {
+        return !crashedThisTurn && super.isEligibleForFiring();
+    }
+
+    @Override
+    public boolean isEligibleForPhysical() {
+        return !crashedThisTurn && super.isEligibleForPhysical();
     }
 
     public void setStunnedTurns(int turns) {
@@ -1037,6 +1118,8 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
     @Override
     public void newRound(int roundNumber) {
         super.newRound(roundNumber);
+
+        crashedThisTurn = false;
 
         incrementMASCAndSuperchargerLevels();
 
@@ -1297,7 +1380,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
         if (!bHitAimed) {
             switch (Compute.d6(2)) {
                 case 2:
-                    rv.setEffect(HitData.EFFECT_CRITICAL);
+                    rv.setEffect(HitData.EFFECT_TAC);
                     break;
                 case 3, 4:
                     rv.setEffect(HitData.EFFECT_VEHICLE_MOVE_DAMAGED);
@@ -1329,7 +1412,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
                     } else if (bRear) {
                         rv = new HitData(LOC_LEFT, false, HitData.EFFECT_VEHICLE_MOVE_DAMAGED);
                     } else {
-                        rv = new HitData(LOC_LEFT, false, HitData.EFFECT_VEHICLE_MOVE_DAMAGED);
+                        rv = new HitData(LOC_RIGHT, false, HitData.EFFECT_VEHICLE_MOVE_DAMAGED);
                     }
                     rv.setMotiveMod(motiveMod);
                     break; ==========================================================================*/
@@ -1438,7 +1521,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
 
         // are we wheeled and in light snow?
         Hex hex = game.getHex(getPosition(), getBoardId());
-        if ((null != hex) &&
+        if ((hex != null) &&
               (getMovementMode() == EntityMovementMode.WHEELED) &&
               (hex.terrainLevel(Terrains.SNOW) == 1)) {
             prd.addModifier(1, "thin snow");
@@ -1798,15 +1881,24 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
         return Math.max(0, caseLocations.size() - explicit);
     }
 
+    /**
+     * A vehicle survives vacuum only if it can hold itself up without air to push against, and is sealed, and its
+     * engine runs with no outside air to breathe. The rules name fission, fusion and fuel cell engines for Combat
+     * Vehicles (TO:AUE p.115) and fission, fusion and electric engines for Support Vehicles (TM p.122); MegaMek's
+     * Support Vehicle "Electric" engine is the battery.
+     *
+     * @return {@code true} when this vehicle will not survive vacuum conditions
+     */
     @Override
     public boolean doomedInVacuum() {
-        if (hasEngine() &&
-              (getEngine().isFusion() ||
-                    getEngine().getEngineType() == Engine.FISSION ||
-                    getEngine().getEngineType() == Engine.FUEL_CELL)) {
-            return !hasEnvironmentalSealing();
+        // Hovercraft, WiGEs and VTOLs all fly by pushing against air, so there is nothing for them to work with in a
+        // vacuum or a trace atmosphere however well sealed they are (TO:AR p.35, Expanded Movement Costs and
+        // Planetary Conditions Table, footnote 31; the ruling that hovercraft belong in that footnote alongside WiGEs
+        // and VTOLs is at battletech.com/forums topic 55634).
+        if (getMovementMode().isHoverVTOLOrWiGE()) {
+            return true;
         }
-        return true;
+        return !EnvironmentalSealingRules.canOperateInVacuum(this);
     }
 
     @Override
@@ -1901,6 +1993,23 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
         burningLocations = 0;
         infernoFire = false;
         infernos.clear();
+    }
+
+    @Override
+    public void clearGameState() {
+        super.clearGameState();
+        unjamTurret(getLocTurret());
+        unjamTurret(getLocTurret2());
+        resetJammedWeapons();
+        extinguishAll();
+        m_nStunnedTurns = 0;
+        // Fortifying and rubble clearing in progress refer to hexes of the last game's map
+        cancelFortify();
+        cancelClearingRubble();
+        // Crew hits taken in the last game's final phase, not yet applied
+        driverHitPS = false;
+        commanderHitPS = false;
+        crewHitPS = false;
     }
 
     /**
@@ -2043,7 +2152,7 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
                             return CRIT_CREW_KILLED;
                         }
                 }
-            } else if (loc == LOC_REAR) {
+            } else if (loc == getLocRear()) {
                 switch (roll) {
                     case 6:
                         for (Mounted<?> m : getWeaponList()) {
@@ -2084,14 +2193,9 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
                             }
                         }
                     case 12:
-                        if (hasEngine()) {
-                            if (getEngine().isFusion() && !engineHit) {
-                                return CRIT_ENGINE;
-                            } else if (!getEngine().isFusion()) {
-                                return CRIT_FUEL_TANK;
-                            }
-                        } else {
-                            return CRIT_NONE;
+                        int fuelTank = getFuelTankCriticalEffect();
+                        if (fuelTank != CRIT_NONE || getEngineType() == Engine.NONE) {
+                            return fuelTank;
                         }
                 }
             } else if ((loc == getLocTurret()) || (loc == getLocTurret2())) {
@@ -2179,17 +2283,30 @@ public class Tank extends Entity implements Fortifiable, RubbleClearer {
                             return (hasEngine() ? CRIT_ENGINE : CRIT_NONE);
                         }
                     case 12:
-                        if (hasEngine()) {
-                            if (getEngine().isFusion() && !engineHit) {
-                                return CRIT_ENGINE;
-                            } else if (!getEngine().isFusion()) {
-                                return CRIT_FUEL_TANK;
-                            }
-                        } else {
-                            return CRIT_NONE;
+                        int fuelTank = getFuelTankCriticalEffect();
+                        if (fuelTank != CRIT_NONE || getEngineType() == Engine.NONE) {
+                            return fuelTank;
                         }
                 }
             }
+        }
+        return CRIT_NONE;
+    }
+
+    /**
+     * Fuel Tank on the side and rear critical tables (TW pp. 195, 197–198, errata v12.0 PRE).
+     * An inapplicable result on a powered vehicle wraps to the top of the same column.
+     */
+    protected int getFuelTankCriticalEffect() {
+        int engineType = getEngineType();
+        if (engineType == Engine.NONE) {
+            return CRIT_NONE;
+        }
+        if (Engine.isFusion(engineType) || engineType == Engine.FISSION) {
+            return engineHit ? CRIT_NONE : CRIT_ENGINE;
+        }
+        if (this instanceof VTOL || engineType == Engine.COMBUSTION_ENGINE || engineType == Engine.FUEL_CELL) {
+            return CRIT_FUEL_TANK;
         }
         return CRIT_NONE;
     }
