@@ -1,10 +1,12 @@
 """Offline coverage: fake Git and Gradle runners, plus local-only Git for staging."""
 
+import io
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,6 +39,8 @@ class PinnedBuildTests(unittest.TestCase):
         self.calls.append((command, kwargs))
         if command[:2] == ["git", "clone"]:
             Path(command[-1]).mkdir()
+            if Path(command[-1]).name == "mm-data":
+                self.data = Path(command[-1])
             (Path(command[-1]) / "gradlew").touch()
             (Path(command[-1]) / "gradlew.bat").touch()
         if any(command[1] == tasks[1] for tasks in pinned.TASKS.values()):
@@ -72,9 +76,14 @@ class PinnedBuildTests(unittest.TestCase):
                       "lib/MegaMekLab.jar": b"jar"}
 
     def build(self, inventory=None, runner=None, identity=None):
-        with patch.object(pinned, "archive_identity", side_effect=identity or self.identity):
-            return pinned.build(inventory or self.inventory, self.sources, self.output,
-                                runner=runner or self.fake)
+        with patch.object(pinned, "archive_identity", side_effect=identity or self.identity), \
+                patch.object(pinned, "prepare_portraits") as prepare:
+            result = pinned.build(inventory or self.inventory, self.sources, self.output,
+                                  runner=runner or self.fake)
+            destination = self.output / f"Portraits-{result['versionCandidate']}.zip"
+            prepare.assert_called_once_with(self.data, self.commits["mm-data"], destination)
+            self.assertEqual(result["portraits"], str(destination.resolve()))
+            return result
 
     def gradle_calls(self):
         return [c for c, _ in self.calls if c[0].endswith(("gradlew", "gradlew.bat"))]
@@ -188,22 +197,29 @@ class PinnedBuildTests(unittest.TestCase):
                 self.build(identity=identity)
             self.assertFalse(self.output.exists())
 
-    def test_dependency_resolution_failure_stops_pinned_build(self):
+    def test_dependency_resolution_failure_is_repeated_then_stops_pinned_build(self):
         directory = self.root / "megamek"
         directory.mkdir()
         (directory / "gradlew").touch()
         (directory / "gradlew.bat").touch()
+        calls = []
 
         def unavailable(command, **kwargs):
+            calls.append(command)
             self.assertNotIn("--offline", command)
             raise subprocess.CalledProcessError(
                 1, command, stderr="Could not resolve dependency: repository unavailable")
 
-        with self.assertRaisesRegex(
-                UnsafeInventory,
-                "MegaMek :megamek:test failed: .*Could not resolve dependency"):
+        with patch.object(release.time, "sleep") as sleep, redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(
+                    UnsafeInventory,
+                    "MegaMek :megamek:test failed: .*Could not resolve dependency"):
             pinned.gradle("MegaMek", pinned.TASKS["MegaMek"][0],
                           {"MegaMek": directory}, [], unavailable)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertNotIn("--refresh-dependencies", calls[0])
+        self.assertTrue(all("--refresh-dependencies" in c for c in calls[1:]))
 
     def test_gradle_failure_names_product_and_task_without_retry(self):
         directory = self.root / "megamek"

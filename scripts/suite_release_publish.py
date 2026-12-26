@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Guarded, single-attempt write phase. Not a workflow entry point.
+"""Guarded write phase. Not a workflow entry point.
 
-The caller must supply an approved inventory and the three archives from the pinned
-nonpublishing build. A failure may leave product tags and releases, but never a partial
-suite record; the next run allocates the next build number and starts over.
+The caller must supply an approved inventory, three archives and portrait pack from the pinned
+nonpublishing build. Each GitHub call is repeated only after a transient failure; the phase
+itself never restarts or rolls back. A failure may leave product tags and releases, but never
+a partial suite record; the next run allocates the next build number and starts over.
 """
 
 import hashlib
@@ -16,11 +17,12 @@ from pathlib import Path
 from suite_release_plan import (
     REPOS, SOURCES, UnsafeInventory, canonical, complete_records, download_asset,
     failure_detail, gh_get, latest, parse_json, plan, release_details, release_inventory,
-    valid_sha, validate_record,
+    retrying, run_gradle, transient_gh_failure, valid_sha, validate_record,
 )
 
 from suite_archive_attestation import attest_archives
-from suite_pinned_build import clean, run, stage
+from suite_pinned_build import clean, stage
+from suite_pinned_data import portrait_blobs, verify_portraits
 
 # GitHub rejects release bodies over 125,000 characters; leave room for the suite header.
 NOTES_LIMIT = 100_000
@@ -39,7 +41,12 @@ def sha_size(path):
 
 
 def api(command, *, payload=None, input_file=None, runner=subprocess.run):
-    """Only fixed GitHub API write shapes; never retry a possibly successful POST."""
+    """Only fixed GitHub API write shapes, repeated only after transient failures.
+
+    Repeating a write cannot duplicate it: GitHub refuses a second ref, release or asset name,
+    and a contents update names the blob it replaces. If a lost response hid a success, the
+    repeat fails instead, as the single attempt would have.
+    """
     with tempfile.TemporaryDirectory(prefix="suite-api-") as temporary:
         if payload is not None:
             # A file keeps long release bodies off the command line.
@@ -49,9 +56,10 @@ def api(command, *, payload=None, input_file=None, runner=subprocess.run):
         if input_file is not None:
             args += ["--input", str(input_file)]
         try:
-            result = runner(args, capture_output=True, check=True)
+            result = retrying(lambda _: runner(args, capture_output=True, check=True),
+                              transient_gh_failure, "gh API write")
         except (OSError, subprocess.CalledProcessError) as error:
-            raise UnsafeInventory(f"write failed (do not retry): {failure_detail(error)}") from None
+            raise UnsafeInventory(f"write failed: {failure_detail(error)}") from None
     return parse_json(result.stdout)
 
 
@@ -187,9 +195,10 @@ def exact_asset(item, details, repo, fetch, directory, getter):
     if not isinstance(assets, list):
         raise UnsafeInventory("missing release assets")
     expected = item["asset"]
-    matches = [a for a in assets if a.get("id") == expected["assetId"]]
-    if (len(matches) != 1 or any(matches[0].get(key) != expected[key]
-                                 for key in ("name", "size"))
+    matches = [a for a in assets if a.get("id") == expected["assetId"]
+               or a.get("name") == expected["name"]]
+    if (len(matches) != 1 or matches[0].get("id") != expected["assetId"]
+            or any(matches[0].get(key) != expected[key] for key in ("name", "size"))
             or matches[0].get("state") != "uploaded"):
         raise UnsafeInventory(f"asset identity mismatch: {repo}")
     path = directory / expected["name"]
@@ -198,9 +207,9 @@ def exact_asset(item, details, repo, fetch, directory, getter):
         raise UnsafeInventory(f"remote asset bytes mismatch: {repo}")
 
 
-def publish(inventory, archives, *, getter=gh_get, fetch=download_asset,
+def publish(inventory, archives, portraits, *, getter=gh_get, fetch=download_asset,
             writes=None, attest=None, validate=None):
-    """Publish after a successful pinned build, with no automatic retry or rollback.
+    """Publish after a successful pinned build, with no rollback or restart.
 
     `validate` must run :megamek:validateSuiteRecord from the pinned MegaMek
     checkout. The caller is responsible for the pinned archive attestation and for
@@ -225,6 +234,11 @@ def publish(inventory, archives, *, getter=gh_get, fetch=download_asset,
         if paths[product].name != f"{product}-{version}.tar.gz":
             raise UnsafeInventory("wrong archive name")
         local[product] = sha_size(paths[product])
+    portraits = Path(portraits)
+    if (portraits.name != f"Portraits-{version}.zip" or portraits.is_symlink()
+            or not portraits.is_file()):
+        raise UnsafeInventory("wrong or missing portrait pack")
+    pack_digest, pack_size = sha_size(portraits)
     provisional = {
         "schemaVersion": 2, "version": version, "channel": channel, "tag": tag,
         "products": {p: {
@@ -238,8 +252,8 @@ def publish(inventory, archives, *, getter=gh_get, fetch=download_asset,
                    "commit": inventory["commits"]["mm-data"]},
     }
     validate_record(provisional)
-    # This callback must include the three independent external verifiers.
-    attest(provisional, paths)
+    # Recheck the pack against its pin and run all three independent external verifiers.
+    attest(provisional, paths, portraits)
     fresh = release_inventory(getter)
     if any(fresh[key] != inventory[key] for key in ("tags", "releases")):
         raise UnsafeInventory("remote release inventory moved after build; no writes")
@@ -279,10 +293,17 @@ def publish(inventory, archives, *, getter=gh_get, fetch=download_asset,
                 **release_presentation(provisional, product, notes[product]))
             item["asset"]["assetId"] = writes.upload(repo, item["releaseId"], paths[product])
             exact_asset(item, release_details(getter)[repo], repo, fetch, directory, getter)
-        # Re-verify all three again before record publication.
+        # The extra asset shares the MegaMek release, never its record entry.
+        host = provisional["products"]["MegaMek"]
+        pack_id = writes.upload("megamek", host["releaseId"], portraits)
+        pack = dict(host, asset={"assetId": pack_id, "name": portraits.name,
+                                 "sha256": pack_digest, "size": pack_size})
+        exact_asset(pack, release_details(getter)["megamek"], "megamek", fetch, directory, getter)
+        # Re-verify every asset before record publication.
         current = release_details(getter)
         for p, repo in REPOS.items():
             exact_asset(provisional["products"][p], current[repo], repo, fetch, directory, getter)
+        exact_asset(pack, current["megamek"], "megamek", fetch, directory, getter)
         validate_record(provisional)
         record_path = directory / f"suite-record-{version}.json"
         record_path.write_text(json.dumps(provisional, indent=2) + "\n", encoding="utf-8")
@@ -317,6 +338,7 @@ def publish_approved(inventory, build_result, sources, *, getter=gh_get,
     if (not isinstance(build_result, dict)
             or build_result.get("status") != "OFFLINE_NONPUBLISHING"
             or build_result.get("versionCandidate") != version
+            or not isinstance(build_result.get("portraits"), str)
             or set(build_result.get("archives", {})) != set(REPOS)
             or build_result.get("productVersions") != {p: version for p in REPOS}):
         raise UnsafeInventory("missing or mismatched successful pinned-build result")
@@ -324,7 +346,9 @@ def publish_approved(inventory, build_result, sources, *, getter=gh_get,
         worktrees = stage(sources, inventory["commits"], Path(temporary), subprocess.run,
                           branch=inventory["branch"])
 
-        def attest(record, paths):
+        def attest(record, paths, portraits):
+            verify_portraits(portraits,
+                             portrait_blobs(Path(temporary) / "mm-data", record["mmData"]["commit"]))
             attest_archives(record, paths, worktrees=worktrees)
             for repo in SOURCES:
                 clean(Path(temporary) / repo, inventory["commits"][repo], subprocess.run)
@@ -332,11 +356,14 @@ def publish_approved(inventory, build_result, sources, *, getter=gh_get,
         def validate(record_path):
             directory = worktrees["MegaMek"]
             executable = directory / ("gradlew.bat" if os.name == "nt" else "gradlew")
-            run([str(executable), ":megamek:validateSuiteRecord", "--no-daemon",
-                 f"-PsuiteRecordFile={record_path}"],
-                cwd=directory)
+            try:
+                run_gradle([str(executable), ":megamek:validateSuiteRecord", "--no-daemon",
+                            f"-PsuiteRecordFile={record_path}"],
+                           "MegaMek :megamek:validateSuiteRecord", cwd=directory)
+            except (OSError, subprocess.CalledProcessError) as error:
+                raise UnsafeInventory(f"local command failed: {failure_detail(error)}") from None
             for repo in SOURCES:
                 clean(Path(temporary) / repo, inventory["commits"][repo], subprocess.run)
 
-        return publish(inventory, build_result["archives"], getter=getter,
+        return publish(inventory, build_result["archives"], build_result["portraits"], getter=getter,
                        fetch=fetch, writes=writes, attest=attest, validate=validate)

@@ -339,6 +339,29 @@ class MovePathHandler extends AbstractTWRuleHandler {
         return deploymentRefused;
     }
 
+    /**
+     * Determines whether collapse should be skipped for the deployment hex of a jump path.
+     * The collapse check is skipped only when the jump lands somewhere other than the deployment hex.
+     *
+     * @param movePath the movement path
+     * @param coords   coordinates to check
+     * @return {@code true} if collapse should be skipped for the supplied coordinates
+     */
+    static boolean shouldSkipDeploymentHexCollapse(MovePath movePath, Coords coords) {
+        if ((movePath == null) || (coords == null) || !movePath.isJumping()) {
+            return false;
+        }
+        for (MoveStep step : movePath.getStepVector()) {
+            if (step.getType() == MoveStepType.DEPLOY) {
+                Coords deploymentPosition = step.getPosition();
+                return (deploymentPosition != null)
+                       && !deploymentPosition.equals(movePath.getFinalCoords())
+                       && deploymentPosition.equals(coords);
+            }
+        }
+        return false;
+    }
+
     void processMovement() {
         // Do the deployment first, avoids future issues
         // Since the step DEPLOY is only used by WoD, just process if it has it.
@@ -380,6 +403,11 @@ class MovePathHandler extends AbstractTWRuleHandler {
                 return;
             }
 
+            if (deploymentProcess.refuseLethalDeployment(entity, position, boardId, entityElevation, assaultDrop)) {
+                deploymentRefused = true;
+                return;
+            }
+
             // Under double blind the client cannot see enemy units, so it may deploy onto one (issue 9488)
             Entity blocker = deploymentProcess.findDeploymentStackingViolation(entity, position, boardId,
                   entityElevation, assaultDrop);
@@ -397,7 +425,8 @@ class MovePathHandler extends AbstractTWRuleHandler {
                                                 entityElevation,
                                                 loadVector,
                                                 assaultDrop,
-                                                setDone);
+                                                setDone,
+                                                shouldSkipDeploymentHexCollapse(md, position));
             Hex hex = gameManager.getGame().getBoard(boardId).getHex(position);
             addReport(gameManager.doSetLocationsExposure(entity, hex, false, entity.getElevation()));
             // Update Aero sensors for a space or atmospheric game
@@ -4825,9 +4854,12 @@ class MovePathHandler extends AbstractTWRuleHandler {
                 // TODO : what if a building collapses into rubble?
             }
 
-            if (stepMoveType != EntityMovementType.MOVE_JUMP && (step.getClearance() == 0 || (entity.getMovementMode()
-                                                                                                    .isWiGE() && (step.getClearance() == 1)) || curElevation == curHex.terrainLevel(
-                    Terrains.BLDG_ELEV) || curElevation == curHex.terrainLevel(Terrains.BRIDGE_ELEV))) {
+            if ((stepMoveType != EntityMovementType.MOVE_JUMP)
+                && !shouldSkipDeploymentHexCollapse(md, curPos)
+                && (step.getClearance() == 0 || (entity.getMovementMode()
+                                                      .isWiGE() && (step.getClearance() == 1))
+                    || curElevation == curHex.terrainLevel(Terrains.BLDG_ELEV)
+                    || curElevation == curHex.terrainLevel(Terrains.BRIDGE_ELEV))) {
                 IBuilding bldg = getGame().getBoard(curBoardId).getBuildingAt(curPos);
                 if ((bldg != null) && (entity.getElevation() >= 0)) {
                     boolean wigeFlyingOver = entity.getMovementMode() == EntityMovementMode.WIGE
